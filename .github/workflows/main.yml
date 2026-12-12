@@ -27,11 +27,12 @@ jobs:
       - name: Set up Android SDK
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          if ! mkdir -p "$SDK_ROOT/licenses" "$SDK_ROOT/platforms" "$SDK_ROOT/build-tools" 2>/dev/null || ! touch "$SDK_ROOT/licenses/.write_test" 2>/dev/null; then
+          if ! mkdir -p "$SDK_ROOT/licenses" "$SDK_ROOT/platforms" "$SDK_ROOT/build-tools" 2>/dev/null \
+            || ! touch "$SDK_ROOT/licenses/.write_test" "$SDK_ROOT/platforms/.write_test" "$SDK_ROOT/build-tools/.write_test" 2>/dev/null; then
             SDK_ROOT="$HOME/android-sdk"
             mkdir -p "$SDK_ROOT/licenses" "$SDK_ROOT/platforms" "$SDK_ROOT/build-tools"
           else
-            rm -f "$SDK_ROOT/licenses/.write_test"
+            rm -f "$SDK_ROOT/licenses/.write_test" "$SDK_ROOT/platforms/.write_test" "$SDK_ROOT/build-tools/.write_test"
           fi
 
           write_license() {
@@ -113,6 +114,7 @@ jobs:
             unzip -q /tmp/gradle.zip -d /tmp/gradle-dist
             /tmp/gradle-dist/gradle-9.3.1/bin/gradle assembleDebug --no-daemon --no-configuration-cache --stacktrace -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
           fi
+          test -s app/build/outputs/apk/debug/app-debug.apk
           ls -lh app/build/outputs/apk/debug/*.apk
 
       - name: Upload APK
