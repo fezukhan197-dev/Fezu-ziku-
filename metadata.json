@@ -1,0 +1,6 @@
+{
+  "name": "Ziku Voice Party",
+  "description": "ज़ीकू वॉइस पार्टी — 9-seat live voice party rooms, animated rocket gifts, ID-based messaging, VIP/SVIP frames, levels 1-100, and wallet system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
