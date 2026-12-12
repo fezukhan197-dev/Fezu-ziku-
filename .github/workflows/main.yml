@@ -27,16 +27,32 @@ jobs:
       - name: Set up Android SDK
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          if [ ! -d "$SDK_ROOT" ] || [ ! -w "$SDK_ROOT" ]; then
+          if ! mkdir -p "$SDK_ROOT/licenses" "$SDK_ROOT/platforms" "$SDK_ROOT/build-tools" 2>/dev/null || ! touch "$SDK_ROOT/licenses/.write_test" 2>/dev/null; then
             SDK_ROOT="$HOME/android-sdk"
-            mkdir -p "$SDK_ROOT"
+            mkdir -p "$SDK_ROOT/licenses" "$SDK_ROOT/platforms" "$SDK_ROOT/build-tools"
+          else
+            rm -f "$SDK_ROOT/licenses/.write_test"
           fi
+
+          write_license() {
+            local file="$1"
+            local hash="$2"
+            touch "$file"
+            if ! grep -qxF "$hash" "$file" 2>/dev/null; then
+              printf '\n%s\n' "$hash" >> "$file"
+            fi
+          }
+
+          write_license "$SDK_ROOT/licenses/android-sdk-license" "24333f8a63b6825ea9c5514f83c2829b004d1fee"
+          write_license "$SDK_ROOT/licenses/android-sdk-license" "8933bad161af4178b1185d1a37fbf41ea5269c55"
+          write_license "$SDK_ROOT/licenses/android-sdk-license" "d56f5187479451eabf01fb78af6dfcb131a6481e"
+          write_license "$SDK_ROOT/licenses/android-sdk-preview-license" "84831b9409646a918e30573bab4c9c91346d8abd"
+          write_license "$SDK_ROOT/licenses/google-gdk-license" "33b6a2b64607f11b759f320ef9dff4ae5c47d97a"
 
           SDKMANAGER=""
           for candidate in \
             "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
-            "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager \
-            "$SDK_ROOT/tools/bin/sdkmanager"; do
+            "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager; do
             if [ -x "$candidate" ]; then
               SDKMANAGER="$candidate"
               break
@@ -53,26 +69,24 @@ jobs:
             SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           fi
 
-          mkdir -p "$SDK_ROOT/licenses"
-          grep -qxF "24333f8a63b6825ea9c5514f83c2829b004d1fee" "$SDK_ROOT/licenses/android-sdk-license" 2>/dev/null || echo "24333f8a63b6825ea9c5514f83c2829b004d1fee" >> "$SDK_ROOT/licenses/android-sdk-license"
-          grep -qxF "84831b9409646a918e30573bab4c9c91346d8abd" "$SDK_ROOT/licenses/android-sdk-preview-license" 2>/dev/null || echo "84831b9409646a918e30573bab4c9c91346d8abd" >> "$SDK_ROOT/licenses/android-sdk-preview-license"
-          grep -qxF "33b6a2b64607f11b759f320ef9dff4ae5c47d97a" "$SDK_ROOT/licenses/google-gdk-license" 2>/dev/null || echo "33b6a2b64607f11b759f320ef9dff4ae5c47d97a" >> "$SDK_ROOT/licenses/google-gdk-license"
-
+          chmod +x "$SDKMANAGER" 2>/dev/null || true
           (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;36.0.0" || true
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-36.1" || "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-36"
+          (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;36.0.0" || true
+          (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-36.1" || (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-36" || true
 
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "Configured Android SDK at $SDK_ROOT"
 
       - name: Restore Debug Keystore & Environment
         run: |
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
-            else
+          if [ ! -s debug.keystore ]; then
+            if [ -s debug.keystore.base64 ]; then
+              tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore || rm -f debug.keystore
+            fi
+            if [ ! -s debug.keystore ]; then
               keytool -genkeypair -v -keystore debug.keystore \
                 -storepass android -alias androiddebugkey -keypass android \
                 -keyalg RSA -keysize 2048 -validity 10000 \
@@ -85,8 +99,6 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '9.3.1'
 
       - name: Build APK
         run: |
@@ -94,10 +106,12 @@ jobs:
             sed -i 's/\r$//' ./gradlew
             chmod +x ./gradlew
           fi
-          if [ -f gradle/wrapper/gradle-wrapper.jar ]; then
-            ./gradlew assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
+          if [ -f gradle/wrapper/gradle-wrapper.jar ] && [ -f ./gradlew ]; then
+            ./gradlew assembleDebug --no-daemon --no-configuration-cache --stacktrace -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
           else
-            gradle assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
+            curl -fsSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-9.3.1-bin.zip
+            unzip -q /tmp/gradle.zip -d /tmp/gradle-dist
+            /tmp/gradle-dist/gradle-9.3.1/bin/gradle assembleDebug --no-daemon --no-configuration-cache --stacktrace -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
           fi
           ls -lh app/build/outputs/apk/debug/*.apk
 
