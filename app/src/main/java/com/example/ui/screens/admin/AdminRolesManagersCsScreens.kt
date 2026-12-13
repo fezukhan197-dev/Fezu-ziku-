@@ -276,6 +276,17 @@ fun AdminManagersContent(
 ) {
     val managers = remember(users) { users.filter { it.role == AdminRole.MANAGER } }
     var pendingRoomConfirm by remember { mutableStateOf<Pair<VoiceRoom, Boolean>?>(null) }
+    var roomSearchQuery by remember { mutableStateOf("") }
+    val filteredRooms = remember(rooms, roomSearchQuery) {
+        val q = roomSearchQuery.trim()
+        if (q.isEmpty()) rooms
+        else rooms.filter {
+            it.title.contains(q, ignoreCase = true) ||
+                it.hostName.contains(q, ignoreCase = true) ||
+                it.roomCode.contains(q, ignoreCase = true) ||
+                it.country.contains(q, ignoreCase = true)
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -353,21 +364,39 @@ fun AdminManagersContent(
 
         // Voice Room Monitoring & Moderation (Super Admin + Manager)
         item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.MeetingRoom, contentDescription = null, tint = ZikuCyan, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Voice Rooms Moderation (${rooms.size})",
-                    color = ZikuTextPrimary,
-                    fontWeight = FontWeight.ExtraBold,
-                    fontSize = 14.sp
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.MeetingRoom, contentDescription = null, tint = ZikuCyan, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Voice Rooms (${rooms.count { it.active }} Live • ${rooms.count { !it.active }} Paused)",
+                        color = ZikuTextPrimary,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 14.sp
+                    )
+                }
             }
         }
-        if (rooms.isEmpty()) {
-            item { EmptyAdminPlaceholder("No active voice rooms found.") }
+        item {
+            AdminUserSearchBar(
+                query = roomSearchQuery,
+                onQueryChange = { roomSearchQuery = it },
+                placeholder = "Search rooms by title, host, country or #code",
+                testTag = "admin_rooms_search_field"
+            )
+        }
+        if (filteredRooms.isEmpty()) {
+            item {
+                EmptyAdminPlaceholder(
+                    if (roomSearchQuery.isBlank()) "No voice rooms found." else "No rooms match \"$roomSearchQuery\"."
+                )
+            }
         } else {
-            items(rooms, key = { it.id }) { room ->
+            items(filteredRooms, key = { it.id }) { room ->
                 Surface(
                     color = ZikuCardSurface,
                     shape = RoundedCornerShape(14.dp),

@@ -284,5 +284,34 @@ class ExampleUnitTest {
         assertTrue(demo.assignRole(primaryActor, protectedPrimaryTarget, com.example.data.AdminRole.NORMAL_USER).isFailure)
         assertTrue(demo.updateUserAccountStatus(primaryActor, protectedPrimaryTarget, com.example.data.AccountStatus.SUSPENDED, "Block").isFailure)
     }
+
+    @Test
+    fun `12-seat room constant, livekit voice config validation, and onlineUsers metric behave accurately`() {
+        assertEquals(12, com.example.data.VOICE_ROOM_SEAT_COUNT)
+
+        val unconfigured = com.example.voice.VoiceServerConfig()
+        org.junit.Assert.assertFalse(unconfigured.isConfigured)
+
+        val partial = com.example.voice.VoiceServerConfig(
+            liveKitUrl = "wss://ziku.livekit.cloud",
+            tokenEndpoint = ""
+        )
+        org.junit.Assert.assertFalse(partial.isConfigured)
+
+        val configured = com.example.voice.VoiceServerConfig(
+            liveKitUrl = "wss://ziku.livekit.cloud",
+            tokenEndpoint = "https://api.example.com/livekit/token"
+        )
+        assertTrue(configured.isConfigured)
+
+        val metrics = com.example.data.AdminDashboardMetrics(
+            totalRegisteredUsers = 50,
+            onlineUsers = 18,
+            totalVoiceRooms = 3
+        )
+        assertEquals(18, metrics.onlineUsers)
+        assertEquals(3, metrics.totalVoiceRooms)
+    }
 }
+
 

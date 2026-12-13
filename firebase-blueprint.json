@@ -92,7 +92,7 @@
     },
     "VoiceRoom": {
       "title": "VoiceRoom",
-      "description": "Live 9-seat voice party room with country tag and rocket heat meter.",
+      "description": "Live 12-seat voice party room with country tag and rocket heat meter.",
       "type": "object",
       "properties": {
         "hostId": { "type": "string" },
@@ -115,7 +115,7 @@
     },
     "RoomSeat": {
       "title": "RoomSeat",
-      "description": "One of the 9 seats (0..8) in a voice party room.",
+      "description": "One of the 12 seats (0..11) in a voice party room.",
       "type": "object",
       "properties": {
         "seatIndex": { "type": "integer" },
@@ -346,7 +346,7 @@
     },
     "/rooms/{roomId}/seats/{seatId}": {
       "schema": { "$ref": "#/entities/RoomSeat" },
-      "description": "The 9 voice seats inside a room."
+      "description": "The 12 voice seats inside a room."
     },
     "/rooms/{roomId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/RoomMessage" },

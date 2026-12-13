@@ -180,7 +180,7 @@ test("PublicProfile: searchable list succeeds, unfiltered fails, cross-user upda
   );
 });
 
-test("VoiceRoom, 9 Seats, and RoomMessages: host create, participant seat claim/mute, gift rocket heat", async () => {
+test("VoiceRoom, 12 Seats, and RoomMessages: host create, participant seat claim/mute, lock/kick & gift rocket heat", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
   const created = pastDate(5000);
@@ -205,7 +205,7 @@ test("VoiceRoom, 9 Seats, and RoomMessages: host create, participant seat claim/
     })
   );
 
-  // Host creates seats 0 and 1
+  // Host creates seat 0, seat 1, and seat 11 (12th seat), while seat 12 is rejected
   await assertSucceeds(
     aliceDb.collection("rooms").doc(roomId).collection("seats").doc("0").set({
       seatIndex: 0,
@@ -236,6 +236,36 @@ test("VoiceRoom, 9 Seats, and RoomMessages: host create, participant seat claim/
       updatedAt: created,
     })
   );
+  await assertSucceeds(
+    aliceDb.collection("rooms").doc(roomId).collection("seats").doc("11").set({
+      seatIndex: 11,
+      occupantUid: "",
+      occupantZikuId: "",
+      occupantName: "",
+      occupantPhotoUrl: "",
+      vipLevel: 0,
+      svipLevel: 0,
+      equippedFrame: "NONE",
+      muted: true,
+      locked: true,
+      updatedAt: created,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("rooms").doc(roomId).collection("seats").doc("12").set({
+      seatIndex: 12,
+      occupantUid: "",
+      occupantZikuId: "",
+      occupantName: "",
+      occupantPhotoUrl: "",
+      vipLevel: 0,
+      svipLevel: 0,
+      equippedFrame: "NONE",
+      muted: true,
+      locked: false,
+      updatedAt: created,
+    })
+  );
 
   // Active rooms filtered query succeeds, unfiltered fails
   await assertSucceeds(bobDb.collection("rooms").where("active", "==", true).get());
@@ -246,7 +276,28 @@ test("VoiceRoom, 9 Seats, and RoomMessages: host create, participant seat claim/
     bobDb.collection("rooms").doc(roomId).collection("seats").where("seatIndex", ">=", 0).orderBy("seatIndex").get()
   );
 
-  // Bob claims empty seat 1 and unmutes himself
+  // Bob CANNOT claim locked seat 11 or unlock it
+  await assertFails(
+    bobDb.collection("rooms").doc(roomId).collection("seats").doc("11").update({
+      occupantUid: BOB_UID,
+      occupantZikuId: "2008811",
+      occupantName: "Bob",
+      occupantPhotoUrl: "",
+      vipLevel: 1,
+      svipLevel: 0,
+      equippedFrame: "VIP_1",
+      muted: false,
+      updatedAt: pastDate(1000),
+    })
+  );
+  await assertFails(
+    bobDb.collection("rooms").doc(roomId).collection("seats").doc("1").update({
+      locked: true,
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  // Bob claims unlocked seat 1 and unmutes himself
   await assertSucceeds(
     bobDb.collection("rooms").doc(roomId).collection("seats").doc("1").update({
       occupantUid: BOB_UID,
@@ -258,6 +309,27 @@ test("VoiceRoom, 9 Seats, and RoomMessages: host create, participant seat claim/
       equippedFrame: "VIP_1",
       muted: false,
       updatedAt: pastDate(1000),
+    })
+  );
+
+  // Host (Alice) can kick Bob off seat 1 and lock seat 11 open/closed
+  await assertSucceeds(
+    aliceDb.collection("rooms").doc(roomId).collection("seats").doc("1").update({
+      occupantUid: "",
+      occupantZikuId: "",
+      occupantName: "",
+      occupantPhotoUrl: "",
+      vipLevel: 0,
+      svipLevel: 0,
+      equippedFrame: "NONE",
+      muted: true,
+      updatedAt: pastDate(950),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("rooms").doc(roomId).collection("seats").doc("11").update({
+      locked: false,
+      updatedAt: pastDate(940),
     })
   );
 
@@ -825,6 +897,78 @@ test("RBAC Admin Panel: Primary Super Admin verification, protection, self-escal
     updatedAt: pastDate(700),
   });
   await assertSucceeds(sellerBatch.commit());
+
+  // Coin Seller CANNOT credit self, transfer negative coins, or exceed sellerInventoryCoins
+  await assertSucceeds(
+    sellerDb.collection("users").doc(SELLER_UID).set({
+      userId: SELLER_UID,
+      zikuId: "778899",
+      displayName: "Zoya Seller",
+      email: "seller@example.com",
+      role: "NORMAL_USER",
+      accountStatus: "ACTIVE",
+      coins: 10000,
+      xp: 0,
+      userLevel: 1,
+      vipLevel: 0,
+      svipLevel: 0,
+      equippedFrame: "NONE",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+  const selfBatch = sellerDb.batch();
+  selfBatch.update(sellerDb.collection("admin_roles").doc(SELLER_UID), {
+    sellerInventoryCoins: 940000,
+    sellerTotalDistributedCoins: 60000,
+    updatedAt: pastDate(650),
+  });
+  selfBatch.update(sellerDb.collection("users").doc(SELLER_UID), {
+    coins: 20000,
+    updatedAt: pastDate(650),
+  });
+  selfBatch.set(sellerDb.collection("admin_transactions").doc("adm_tx_self"), {
+    txCode: "SEL-SELF-01",
+    senderUid: SELLER_UID,
+    senderZikuId: "778899",
+    senderName: "Zoya Seller",
+    senderRole: "COIN_SELLER",
+    receiverUid: SELLER_UID,
+    receiverZikuId: "778899",
+    receiverName: "Zoya Seller",
+    txType: "SELLER_TRANSFER",
+    amountCoins: 10000,
+    previousBalance: 10000,
+    newBalance: 20000,
+    status: "COMPLETED",
+    note: "Self transfer attempt",
+    createdAt: pastDate(650),
+  });
+  await assertFails(selfBatch.commit());
+
+  const overCapBatch = sellerDb.batch();
+  overCapBatch.update(sellerDb.collection("admin_roles").doc(SELLER_UID), {
+    sellerInventoryCoins: -50000,
+    sellerTotalDistributedCoins: 1050000,
+    updatedAt: pastDate(640),
+  });
+  overCapBatch.update(sellerDb.collection("users").doc(BOB_UID), {
+    coins: 1600000,
+    updatedAt: pastDate(640),
+  });
+  await assertFails(overCapBatch.commit());
+
+  const deductBatch = sellerDb.batch();
+  deductBatch.update(sellerDb.collection("admin_roles").doc(SELLER_UID), {
+    sellerInventoryCoins: 960000,
+    sellerTotalDistributedCoins: 40000,
+    updatedAt: pastDate(630),
+  });
+  deductBatch.update(sellerDb.collection("users").doc(BOB_UID), {
+    coins: 590000,
+    updatedAt: pastDate(630),
+  });
+  await assertFails(deductBatch.commit());
 
   // 8. Manager can suspend Normal User, CANNOT edit coins or roles; CS WORK can reply to ticket, CANNOT edit coins
   await assertSucceeds(

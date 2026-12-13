@@ -133,6 +133,8 @@ import com.example.ui.theme.ZikuMidnight
 import com.example.ui.theme.ZikuObsidian
 import com.example.ui.theme.ZikuRuby
 import com.example.ui.theme.ZikuVoicePartyTheme
+import com.example.voice.LiveKitVoiceManager
+import com.example.voice.VoiceConnectionState
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
@@ -215,7 +217,7 @@ fun ZikuAuthenticatedShell(firebaseUser: FirebaseUser) {
                 }
                 val dbId = app.getString(R.string.firestore_database_id)
                 val db = FirebaseFirestore.getInstance(dbId)
-                MainViewModel(ZikuRepository(db), uid)
+                MainViewModel(ZikuRepository(db), uid, LiveKitVoiceManager(app))
             }
         }
     )
@@ -258,6 +260,7 @@ fun ZikuAuthenticatedShell(firebaseUser: FirebaseUser) {
     val rocketEvent by viewModel.rocketEvent.collectAsStateWithLifecycle()
     val giftCelebration by viewModel.giftCelebration.collectAsStateWithLifecycle()
     val roomEffectsSettings by viewModel.roomEffectsSettings.collectAsStateWithLifecycle()
+    val voiceConnectionState by viewModel.voiceConnectionState.collectAsStateWithLifecycle()
     val liveAdminAccess by adminViewModel.liveAccessContext.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -343,6 +346,9 @@ fun ZikuAuthenticatedShell(firebaseUser: FirebaseUser) {
                 activeLuckyComboFlow = viewModel.activeLuckyCombo,
                 roomEffectsSettingsFlow = viewModel.roomEffectsSettings,
                 giftBannerStripEventFlow = viewModel.giftBannerStripEvent,
+                voiceConnectionStateFlow = viewModel.voiceConnectionState,
+                voiceActiveSpeakersFlow = viewModel.voiceActiveSpeakers,
+                voiceServerConfigFlow = viewModel.voiceServerConfig,
                 onClearGiftBannerStrip = { viewModel.clearGiftBannerStrip() },
                 onToggleGiftBannerStrip = { viewModel.toggleGiftBannerStrip() },
                 onToggleGiftAnimations = { viewModel.toggleGiftAnimations() },
@@ -352,6 +358,15 @@ fun ZikuAuthenticatedShell(firebaseUser: FirebaseUser) {
                 onUpdateRoomHostSettings = { title, country, category ->
                     viewModel.updateRoomHostSettings(selectedRoomId!!, title, country, category)
                 },
+                onToggleSeatLock = { seatIdx -> viewModel.toggleSeatLock(selectedRoomId!!, seatIdx) },
+                onHostSetSeatMuted = { seatIdx, muted ->
+                    viewModel.hostSetSeatMuted(selectedRoomId!!, seatIdx, muted)
+                },
+                onKickSeatOccupant = { seatIdx -> viewModel.kickSeatOccupant(selectedRoomId!!, seatIdx) },
+                onSaveVoiceServerConfig = { url, endpoint ->
+                    viewModel.updateVoiceServerConfig(url, endpoint, userPrivate)
+                },
+                onRetryVoiceConnection = { viewModel.retryVoiceConnection(userPrivate) },
                 onMinimizeRoom = { viewModel.minimizeRoom() },
                 onLeaveRoom = { viewModel.leaveRoom() },
                 onToggleSeat = { seat -> viewModel.toggleSeat(selectedRoomId!!, seat, userPrivate) },
@@ -679,6 +694,7 @@ fun ZikuAuthenticatedShell(firebaseUser: FirebaseUser) {
                         room = activeRoom,
                         seats = activeSeats,
                         currentUser = userPrivate,
+                        voiceConnectionState = voiceConnectionState,
                         onMaximize = { viewModel.maximizeRoom() },
                         onToggleMicOrSeat = {
                             val roomId = selectedRoomId ?: return@MiniVoiceRoomBar
@@ -686,7 +702,7 @@ fun ZikuAuthenticatedShell(firebaseUser: FirebaseUser) {
                             if (mySeat != null) {
                                 viewModel.toggleMicMute(roomId, mySeat)
                             } else {
-                                val emptySeat = activeSeats.firstOrNull { it.occupantUid.isEmpty() }
+                                val emptySeat = activeSeats.firstOrNull { it.occupantUid.isEmpty() && !it.locked }
                                 if (emptySeat != null) {
                                     viewModel.toggleSeat(roomId, emptySeat, userPrivate)
                                 }
@@ -742,6 +758,7 @@ private fun MiniVoiceRoomBar(
     room: VoiceRoom?,
     seats: List<RoomSeat>,
     currentUser: UserPrivate,
+    voiceConnectionState: VoiceConnectionState,
     onMaximize: () -> Unit,
     onToggleMicOrSeat: () -> Unit,
     onPermissionDenied: () -> Unit,
@@ -801,11 +818,18 @@ private fun MiniVoiceRoomBar(
                         modifier = Modifier
                             .size(7.dp)
                             .clip(CircleShape)
-                            .background(ZikuEmerald)
+                            .background(
+                                if (voiceConnectionState is VoiceConnectionState.Error) ZikuRuby else ZikuEmerald
+                            )
                     )
                     Spacer(modifier = Modifier.width(5.dp))
                     Text(
-                        text = if (isUnmuted) "Mic Live • Tap to return" else "Minimized • Tap to return",
+                        text = when {
+                            isUnmuted && voiceConnectionState is VoiceConnectionState.Connected -> "LiveKit Mic On • Tap to return"
+                            isUnmuted -> "Mic Live • Tap to return"
+                            voiceConnectionState is VoiceConnectionState.Connected -> "Audio Connected • Tap to return"
+                            else -> "Minimized • Tap to return"
+                        },
                         color = ZikuCyan,
                         fontSize = 11.sp,
                         maxLines = 1,

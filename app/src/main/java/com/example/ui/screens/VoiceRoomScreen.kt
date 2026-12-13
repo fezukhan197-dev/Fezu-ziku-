@@ -42,8 +42,11 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CardGiftcard
 import androidx.compose.material.icons.filled.Casino
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
@@ -111,6 +114,8 @@ import com.example.ui.RoomGameMode
 import com.example.ui.UiState
 import com.example.ui.components.FramedAvatar
 import com.example.ui.components.VipSvipBadgePill
+import com.example.voice.VoiceConnectionState
+import com.example.voice.VoiceServerConfig
 import com.example.ui.theme.ZikuAmber
 import com.example.ui.theme.ZikuCardElevated
 import com.example.ui.theme.ZikuCardSurface
@@ -121,6 +126,7 @@ import com.example.ui.theme.ZikuMagenta
 import com.example.ui.theme.ZikuMidnight
 import com.example.ui.theme.ZikuObsidian
 import com.example.ui.theme.ZikuRuby
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
 
@@ -138,6 +144,9 @@ fun VoiceRoomScreen(
     activeLuckyComboFlow: StateFlow<ActiveLuckyComboState?>,
     roomEffectsSettingsFlow: StateFlow<RoomEffectsSettings>,
     giftBannerStripEventFlow: StateFlow<GiftBannerStripEvent?>,
+    voiceConnectionStateFlow: StateFlow<VoiceConnectionState> = MutableStateFlow(VoiceConnectionState.Idle),
+    voiceActiveSpeakersFlow: StateFlow<Set<String>> = MutableStateFlow(emptySet()),
+    voiceServerConfigFlow: StateFlow<VoiceServerConfig> = MutableStateFlow(VoiceServerConfig()),
     onClearGiftBannerStrip: () -> Unit,
     onToggleGiftBannerStrip: () -> Unit,
     onToggleGiftAnimations: () -> Unit,
@@ -145,6 +154,11 @@ fun VoiceRoomScreen(
     onToggleRoomSounds: () -> Unit,
     onSetAllEffects: (Boolean) -> Unit,
     onUpdateRoomHostSettings: (title: String, country: String, category: String) -> Unit,
+    onToggleSeatLock: (Int) -> Unit = {},
+    onHostSetSeatMuted: (Int, Boolean) -> Unit = { _, _ -> },
+    onKickSeatOccupant: (Int) -> Unit = {},
+    onSaveVoiceServerConfig: (String, String) -> Unit = { _, _ -> },
+    onRetryVoiceConnection: () -> Unit = {},
     onMinimizeRoom: () -> Unit,
     onLeaveRoom: () -> Unit,
     onToggleSeat: (RoomSeat) -> Unit,
@@ -182,6 +196,8 @@ fun VoiceRoomScreen(
     var showRocketEventSheet by remember { mutableStateOf(false) }
     var showRoomSettingsSheet by remember { mutableStateOf(false) }
     var showFourDotSheet by remember { mutableStateOf(false) }
+    var selectedSeatForAction by remember { mutableStateOf<RoomSeat?>(null) }
+    var pendingSeatToClaim by remember { mutableStateOf<RoomSeat?>(null) }
     var micNotice by remember { mutableStateOf<String?>(null) }
 
     val room = (roomState as? UiState.Success)?.data
@@ -190,18 +206,28 @@ fun VoiceRoomScreen(
     val activeLuckyCombo by activeLuckyComboFlow.collectAsStateWithLifecycle()
     val effectsSettings by roomEffectsSettingsFlow.collectAsStateWithLifecycle()
     val giftBannerStripEvent by giftBannerStripEventFlow.collectAsStateWithLifecycle()
+    val voiceConnectionState by voiceConnectionStateFlow.collectAsStateWithLifecycle()
+    val voiceActiveSpeakers by voiceActiveSpeakersFlow.collectAsStateWithLifecycle()
+    val voiceServerConfig by voiceServerConfigFlow.collectAsStateWithLifecycle()
 
+    val isHost = room?.hostId == user.userId
     val mySeat = seats.firstOrNull { it.occupantUid == user.userId }
     val isMyMicUnmuted = mySeat != null && !mySeat.muted
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
+        val pendingJoin = pendingSeatToClaim
+        pendingSeatToClaim = null
         if (granted) {
             micNotice = null
-            if (mySeat != null) onToggleMicMute(mySeat)
+            if (pendingJoin != null) {
+                onToggleSeat(pendingJoin)
+            } else if (mySeat != null && mySeat.muted) {
+                onToggleMicMute(mySeat)
+            }
         } else {
-            micNotice = "Microphone permission is needed to unmute in voice seats."
+            micNotice = "Microphone permission is needed to speak in live voice seats."
         }
     }
 
@@ -271,7 +297,7 @@ fun VoiceRoomScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "ID: ${room?.roomCode ?: "..."} • ${room?.country ?: ""} • 9 Seats",
+                            text = "ID: ${room?.roomCode ?: "..."} • ${room?.country ?: ""} • 12 Seats",
                             style = MaterialTheme.typography.labelSmall,
                             color = ZikuCyan
                         )
@@ -433,6 +459,56 @@ fun VoiceRoomScreen(
                 }
             }
 
+            // Compact Real-Time Voice Engine Status Pill (LiveKit)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val (voiceLabel, voiceColor) = when (val vs = voiceConnectionState) {
+                    is VoiceConnectionState.Connected -> {
+                        val micTxt = if (vs.isMicPublishing) "Mic Live" else "Listening"
+                        "🔊 LiveKit Voice • ${vs.participantCount} online ($micTxt)" to ZikuEmerald
+                    }
+                    is VoiceConnectionState.Connecting -> "🔄 Connecting LiveKit audio..." to ZikuCyan
+                    is VoiceConnectionState.Reconnecting -> "🔄 Reconnecting audio..." to ZikuAmber
+                    is VoiceConnectionState.Unconfigured -> "⚙️ Voice Server Setup (Tap)" to ZikuAmber
+                    is VoiceConnectionState.Error -> "⚠️ Voice Error (Tap to Retry)" to ZikuRuby
+                    VoiceConnectionState.Idle -> "🎙️ 12-Seat Voice Stage" to ZikuCyan
+                }
+                Surface(
+                    color = voiceColor.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(1.dp, voiceColor.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .clickable {
+                            when (voiceConnectionState) {
+                                is VoiceConnectionState.Error -> onRetryVoiceConnection()
+                                else -> showRoomSettingsSheet = true
+                            }
+                        }
+                        .testTag("room_voice_status_pill")
+                ) {
+                    Text(
+                        text = voiceLabel,
+                        color = voiceColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                    )
+                }
+                Text(
+                    text = "${seats.count { it.occupantUid.isNotEmpty() }}/12 Seated",
+                    color = Color.White.copy(alpha = 0.72f),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
             // Long Sliding Gift Banner Strip ("पट्टी") — Controlled ON/OFF from Room Settings & 4-Dot Menu
             GiftScrollingBannerStrip(
                 event = giftBannerStripEvent,
@@ -440,37 +516,62 @@ fun VoiceRoomScreen(
                 onFinished = onClearGiftBannerStrip
             )
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(4.dp))
 
-            // 9-Seat Stage:
-            // Top Center = 1 Seat (0)
-            // Middle Row = 4 Seats (1, 2, 3, 4)
-            // Bottom Row = 4 Seats (5, 6, 7, 8)
+            // 12-Seat Stage:
+            // Top Center = Host Throne Seat (0)
+            // Row 1 = Seats 1..4
+            // Row 2 = Seats 5..8
+            // Row 3 = Seats 9..11 (centered)
             val seatByIdx = seats.associateBy { it.seatIndex }
+            val onSeatClick: (RoomSeat) -> Unit = { seat ->
+                when {
+                    seat.occupantUid == user.userId -> {
+                        selectedSeatForAction = seat
+                    }
+                    isHost && seat.seatIndex > 0 -> {
+                        selectedSeatForAction = seat
+                    }
+                    seat.locked -> {
+                        micNotice = "Seat #${seat.seatIndex + 1} is locked by the host."
+                    }
+                    seat.occupantUid.isEmpty() -> {
+                        val hasPerm = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (hasPerm) {
+                            onToggleSeat(seat)
+                        } else {
+                            pendingSeatToClaim = seat
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+                    else -> {
+                        micNotice = "Seat #${seat.seatIndex + 1} is occupied by ${seat.occupantName}."
+                    }
+                }
+            }
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Top Center Host Seat (1 seat)
+                // Top Center Host Seat (Seat 0)
                 VoiceSeatNode(
                     seat = seatByIdx[0] ?: RoomSeat(seatIndex = 0),
                     isHostThrone = true,
                     currentUid = user.userId,
-                    avatarSize = 58.dp,
-                    onClick = { seat ->
-                        if (seat.occupantUid == user.userId) {
-                            onToggleMicMute(seat)
-                        } else if (seat.occupantUid.isEmpty()) {
-                            onToggleSeat(seat)
-                        }
-                    }
+                    activeSpeakers = voiceActiveSpeakers,
+                    avatarSize = 52.dp,
+                    onClick = onSeatClick
                 )
 
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
 
-                // Second Row: 4 Seats (1..4)
+                // Row 1: Seats 1..4
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -480,16 +581,17 @@ fun VoiceRoomScreen(
                             seat = seatByIdx[idx] ?: RoomSeat(seatIndex = idx),
                             isHostThrone = false,
                             currentUid = user.userId,
-                            avatarSize = 46.dp,
-                            onClick = { seat -> onToggleSeat(seat) },
+                            activeSpeakers = voiceActiveSpeakers,
+                            avatarSize = 40.dp,
+                            onClick = onSeatClick,
                             modifier = Modifier.weight(1f)
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
 
-                // Third Row: 4 Seats (5..8)
+                // Row 2: Seats 5..8
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -499,11 +601,35 @@ fun VoiceRoomScreen(
                             seat = seatByIdx[idx] ?: RoomSeat(seatIndex = idx),
                             isHostThrone = false,
                             currentUid = user.userId,
-                            avatarSize = 46.dp,
-                            onClick = { seat -> onToggleSeat(seat) },
+                            activeSpeakers = voiceActiveSpeakers,
+                            avatarSize = 40.dp,
+                            onClick = onSeatClick,
                             modifier = Modifier.weight(1f)
                         )
                     }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                // Row 3: Seats 9..11
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Spacer(modifier = Modifier.weight(0.5f))
+                    for (idx in 9..11) {
+                        VoiceSeatNode(
+                            seat = seatByIdx[idx] ?: RoomSeat(seatIndex = idx),
+                            isHostThrone = false,
+                            currentUid = user.userId,
+                            activeSpeakers = voiceActiveSpeakers,
+                            avatarSize = 40.dp,
+                            onClick = onSeatClick,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Spacer(modifier = Modifier.weight(0.5f))
                 }
             }
 
@@ -858,6 +984,10 @@ fun VoiceRoomScreen(
             room = room,
             user = user,
             effectsSettings = effectsSettings,
+            voiceConnectionState = voiceConnectionState,
+            voiceServerConfig = voiceServerConfig,
+            onSaveVoiceServerConfig = onSaveVoiceServerConfig,
+            onRetryVoiceConnection = onRetryVoiceConnection,
             onToggleGiftBannerStrip = onToggleGiftBannerStrip,
             onToggleGiftAnimations = onToggleGiftAnimations,
             onToggleRocketEffects = onToggleRocketEffects,
@@ -869,6 +999,61 @@ fun VoiceRoomScreen(
             onMinimizeRoom = onMinimizeRoom,
             onExitRoom = onLeaveRoom,
             onDismiss = { showRoomSettingsSheet = false }
+        )
+    }
+
+    selectedSeatForAction?.let { targetSeat ->
+        SeatActionDialog(
+            seat = targetSeat,
+            isMine = targetSeat.occupantUid == user.userId,
+            isHost = isHost,
+            onDismiss = { selectedSeatForAction = null },
+            onToggleSelfMic = {
+                selectedSeatForAction = null
+                if (targetSeat.muted) {
+                    val hasPerm = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasPerm) {
+                        onToggleMicMute(targetSeat)
+                    } else {
+                        pendingSeatToClaim = null
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                } else {
+                    onToggleMicMute(targetSeat)
+                }
+            },
+            onLeaveOrTakeSeat = {
+                selectedSeatForAction = null
+                if (targetSeat.occupantUid == user.userId) {
+                    onToggleSeat(targetSeat)
+                } else {
+                    val hasPerm = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasPerm) {
+                        onToggleSeat(targetSeat)
+                    } else {
+                        pendingSeatToClaim = targetSeat
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+            },
+            onHostSetMuted = { muted ->
+                selectedSeatForAction = null
+                onHostSetSeatMuted(targetSeat.seatIndex, muted)
+            },
+            onKickParticipant = {
+                selectedSeatForAction = null
+                onKickSeatOccupant(targetSeat.seatIndex)
+            },
+            onToggleLock = {
+                selectedSeatForAction = null
+                onToggleSeatLock(targetSeat.seatIndex)
+            }
         )
     }
 
@@ -999,12 +1184,15 @@ private fun VoiceSeatNode(
     seat: RoomSeat,
     isHostThrone: Boolean,
     currentUid: String,
+    activeSpeakers: Set<String>,
     avatarSize: Dp,
     onClick: (RoomSeat) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val isOccupied = seat.occupantUid.isNotEmpty()
     val isMine = seat.occupantUid == currentUid
+    val isSpeaking = isOccupied && !seat.muted &&
+        (activeSpeakers.isEmpty() || activeSpeakers.contains(seat.occupantUid))
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1020,7 +1208,7 @@ private fun VoiceSeatNode(
                     displayName = seat.occupantName,
                     equippedFrame = seat.equippedFrame,
                     size = avatarSize,
-                    isSpeaking = !seat.muted
+                    isSpeaking = isSpeaking
                 )
             } else {
                 Box(
@@ -1028,15 +1216,26 @@ private fun VoiceSeatNode(
                         .size(avatarSize + 14.dp)
                         .padding(7.dp)
                         .clip(CircleShape)
-                        .background(ZikuCardSurface.copy(alpha = 0.8f))
-                        .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape),
+                        .background(
+                            if (seat.locked) ZikuRuby.copy(alpha = 0.16f)
+                            else ZikuCardSurface.copy(alpha = 0.8f)
+                        )
+                        .border(
+                            1.dp,
+                            if (seat.locked) ZikuRuby.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.22f),
+                            CircleShape
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Add,
-                        contentDescription = "Take seat ${seat.seatIndex + 1}",
-                        tint = ZikuCyan,
-                        modifier = Modifier.size(20.dp)
+                        imageVector = if (seat.locked) Icons.Default.Lock else Icons.Default.Add,
+                        contentDescription = if (seat.locked) {
+                            "Locked seat ${seat.seatIndex + 1}"
+                        } else {
+                            "Take seat ${seat.seatIndex + 1}"
+                        },
+                        tint = if (seat.locked) ZikuRuby else ZikuCyan,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
@@ -1065,11 +1264,16 @@ private fun VoiceSeatNode(
             text = when {
                 isOccupied && isMine -> "${seat.occupantName} (You)"
                 isOccupied -> seat.occupantName
+                seat.locked -> "Locked"
                 isHostThrone -> "Host Seat"
                 else -> "Seat ${seat.seatIndex + 1}"
             },
             style = MaterialTheme.typography.labelSmall,
-            color = if (isOccupied) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+            color = when {
+                isOccupied -> Color.White
+                seat.locked -> ZikuRuby
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            },
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center
@@ -1078,6 +1282,155 @@ private fun VoiceSeatNode(
             VipSvipBadgePill(vipLevel = seat.vipLevel, svipLevel = seat.svipLevel)
         }
     }
+}
+
+@Composable
+private fun SeatActionDialog(
+    seat: RoomSeat,
+    isMine: Boolean,
+    isHost: Boolean,
+    onDismiss: () -> Unit,
+    onToggleSelfMic: () -> Unit,
+    onLeaveOrTakeSeat: () -> Unit,
+    onHostSetMuted: (Boolean) -> Unit,
+    onKickParticipant: () -> Unit,
+    onToggleLock: () -> Unit
+) {
+    val isOccupied = seat.occupantUid.isNotEmpty()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ZikuMidnight,
+        title = {
+            Text(
+                text = when {
+                    isMine -> "Seat #${seat.seatIndex + 1} (You)"
+                    isOccupied -> "Host Controls • ${seat.occupantName}"
+                    else -> "Host Seat #${seat.seatIndex + 1}"
+                },
+                color = ZikuGold,
+                fontWeight = FontWeight.ExtraBold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (isMine) {
+                    Button(
+                        onClick = onToggleSelfMic,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (seat.muted) ZikuEmerald else ZikuAmber,
+                            contentColor = ZikuObsidian
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("seat_dialog_toggle_mic")
+                    ) {
+                        Icon(
+                            imageVector = if (seat.muted) Icons.Default.Mic else Icons.Default.MicOff,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (seat.muted) "Unmute Microphone" else "Mute Microphone",
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onLeaveOrTakeSeat,
+                        border = BorderStroke(1.dp, ZikuRuby),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("seat_dialog_leave_seat")
+                    ) {
+                        Text("Step Down From Seat", color = ZikuRuby, fontWeight = FontWeight.Bold)
+                    }
+                } else if (isHost && seat.seatIndex > 0) {
+                    if (isOccupied) {
+                        Button(
+                            onClick = { onHostSetMuted(!seat.muted) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (seat.muted) ZikuEmerald else ZikuAmber,
+                                contentColor = ZikuObsidian
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("host_seat_mute_button")
+                        ) {
+                            Icon(
+                                imageVector = if (seat.muted) Icons.Default.Mic else Icons.Default.MicOff,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (seat.muted) "Unmute Participant" else "Mute Participant",
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                        Button(
+                            onClick = onKickParticipant,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ZikuRuby,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("host_seat_kick_button")
+                        ) {
+                            Icon(Icons.Default.PersonRemove, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Remove From Seat", fontWeight = FontWeight.ExtraBold)
+                        }
+                    } else if (!seat.locked) {
+                        Button(
+                            onClick = onLeaveOrTakeSeat,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ZikuCyan,
+                                contentColor = ZikuObsidian
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("host_seat_move_button")
+                        ) {
+                            Text("Move to Seat #${seat.seatIndex + 1}", fontWeight = FontWeight.ExtraBold)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onToggleLock,
+                        border = BorderStroke(1.dp, if (seat.locked) ZikuEmerald else ZikuRuby),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("host_seat_lock_button")
+                    ) {
+                        Icon(
+                            imageVector = if (seat.locked) Icons.Default.LockOpen else Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = if (seat.locked) ZikuEmerald else ZikuRuby,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (seat.locked) "Unlock Seat" else "Lock Seat",
+                            color = if (seat.locked) ZikuEmerald else ZikuRuby,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = Color.White)
+            }
+        }
+    )
 }
 
 @Composable

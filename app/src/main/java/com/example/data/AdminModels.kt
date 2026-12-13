@@ -236,6 +236,7 @@ data class AdminDashboardMetrics(
     val totalRegisteredUsers: Int = 0,
     val activeUsers: Int = 0,
     val totalVoiceRooms: Int = 0,
+    val onlineUsers: Int = 0,
     val totalManagers: Int = 0,
     val totalCsWorkMembers: Int = 0,
     val totalCoinSellers: Int = 0,

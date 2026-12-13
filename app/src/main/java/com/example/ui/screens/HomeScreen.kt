@@ -412,7 +412,7 @@ fun HomeScreen(
                                     fontSize = 19.sp
                                 )
                                 Text(
-                                    text = "Live 9-Seat Voice Rooms",
+                                    text = "Live 12-Seat Voice Rooms",
                                     color = Color.White,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 13.sp
@@ -580,7 +580,7 @@ fun HomeScreen(
                                         )
                                         Spacer(modifier = Modifier.height(6.dp))
                                         Text(
-                                            text = "Tap + above to launch a 9-seat party room!",
+                                            text = "Tap + above to launch a 12-seat party room!",
                                             style = MaterialTheme.typography.bodyMedium,
                                             color = Color(0xFF9AC5BE)
                                         )
@@ -866,7 +866,7 @@ private fun CreateRoomBottomSheet(
                 .padding(horizontal = 20.dp, vertical = 12.dp)
         ) {
             Text(
-                text = "Create 9-Seat Voice Room",
+                text = "Create 12-Seat Voice Room",
                 style = MaterialTheme.typography.titleLarge,
                 color = ZikuGold,
                 fontWeight = FontWeight.Bold

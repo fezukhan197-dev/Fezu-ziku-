@@ -234,7 +234,7 @@ service cloud.firestore {
     }
 
     function isValidRoomSeat(data) {
-      return data.seatIndex is int && data.seatIndex >= 0 && data.seatIndex <= 8 &&
+      return data.seatIndex is int && data.seatIndex >= 0 && data.seatIndex <= 11 &&
              data.occupantUid is string && data.occupantUid.size() <= 128 &&
              (!('occupantZikuId' in data) || (data.occupantZikuId is string && data.occupantZikuId.size() <= 16)) &&
              data.occupantName is string && data.occupantName.size() <= 60 &&
@@ -514,7 +514,7 @@ service cloud.firestore {
                        incoming().keys().hasOnly(['txCode', 'senderUid', 'senderZikuId', 'senderName', 'senderRole', 'receiverUid', 'receiverZikuId', 'receiverName', 'txType', 'amountCoins', 'previousBalance', 'newBalance', 'status', 'note', 'createdAt']) &&
                        isValidAdminCoinTransaction(incoming()) && (
                          (isSuperAdmin() && incoming().senderRole == 'SUPER_ADMIN') ||
-                         (isCoinSeller() && incoming().senderRole == 'COIN_SELLER' && incoming().txType == 'SELLER_TRANSFER')
+                         (isCoinSeller() && incoming().senderRole == 'COIN_SELLER' && incoming().txType == 'SELLER_TRANSFER' && incoming().receiverUid != request.auth.uid)
                        );
       allow update, delete: if false;
     }

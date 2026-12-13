@@ -1,4 +1,6 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.io.File
+import java.util.Properties
 
 plugins {
   alias(libs.plugins.android.application)
@@ -20,6 +22,20 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    val envProps = Properties().apply {
+      listOf(File(rootDir, ".env.example"), File(rootDir, ".env")).forEach { envFile ->
+        if (envFile.exists()) {
+          envFile.inputStream().use { load(it) }
+        }
+      }
+    }
+    fun readSafeEnv(key: String): String {
+      val raw = (System.getenv(key) ?: envProps.getProperty(key) ?: "").trim()
+      return raw.removeSurrounding("\"").replace("\\", "\\\\").replace("\"", "\\\"")
+    }
+    buildConfigField("String", "LIVEKIT_URL", "\"${readSafeEnv("LIVEKIT_URL")}\"")
+    buildConfigField("String", "LIVEKIT_TOKEN_ENDPOINT", "\"${readSafeEnv("LIVEKIT_TOKEN_ENDPOINT")}\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -76,6 +92,8 @@ secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+  ignoreList.add("LIVEKIT_URL")
+  ignoreList.add("LIVEKIT_TOKEN_ENDPOINT")
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
@@ -118,6 +136,7 @@ dependencies {
   // implementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
+  implementation(libs.livekit.android)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   // implementation(libs.okhttp)

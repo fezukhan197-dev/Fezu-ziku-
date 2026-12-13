@@ -248,6 +248,8 @@ data class DailyTaskDaySpec(
     val emoji: String
 )
 
+const val VOICE_ROOM_SEAT_COUNT = 12
+
 data class GreedySlot(
     val id: String,
     val name: String,
@@ -580,7 +582,7 @@ object ZikuCatalog {
         MedalSpec("ROOM_STARCROWN_3", "StarCrown Top3", MedalScope.ROOM_ACTIVITY, 2, "🎵", Color(0xFFC084FC), "Room Rocket #3"),
         MedalSpec("ROOM_1B_MEDAL", "1B Room Medal", MedalScope.ROOM_ACTIVITY, 2, "🤝", Color(0xFF34D399), "Active Room Milestone"),
         MedalSpec("ROOM_WELCOME", "Welcome Room", MedalScope.ROOM_ACTIVITY, 2, "🎊", Color(0xFFFBBF24), "Host Welcome Party"),
-        MedalSpec("ROOM_PARTY", "Party Room", MedalScope.ROOM_ACTIVITY, 2, "🎉", Color(0xFFF472B6), "9-Seat Party Host"),
+        MedalSpec("ROOM_PARTY", "Party Room", MedalScope.ROOM_ACTIVITY, 2, "🎉", Color(0xFFF472B6), "12-Seat Party Host"),
         MedalSpec("ROOM_HOST_CROWN", "Sovereign Room", MedalScope.ROOM_ACHIEVEMENT, 3, "🏰", Color(0xFFFFD700), "Room Heat 100%")
     )
 

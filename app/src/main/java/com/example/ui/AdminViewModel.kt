@@ -251,6 +251,7 @@ class AdminViewModel(
             totalRegisteredUsers = users.size,
             activeUsers = users.count { it.accountStatus == AccountStatus.ACTIVE },
             totalVoiceRooms = roomList.count { it.active },
+            onlineUsers = roomList.filter { it.active }.sumOf { maxOf(1, it.activeCount) },
             totalManagers = users.count { it.role == AdminRole.MANAGER },
             totalCsWorkMembers = users.count { it.role == AdminRole.CS_WORK },
             totalCoinSellers = users.count { it.role == AdminRole.COIN_SELLER },

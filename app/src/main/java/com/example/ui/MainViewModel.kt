@@ -25,6 +25,10 @@ import com.example.data.WalletTransaction
 import com.example.data.ZikuCatalog
 import com.example.data.ZikuRepository
 import com.example.data.formatIndianCoins
+import com.example.voice.NoOpVoiceEngineController
+import com.example.voice.VoiceConnectionState
+import com.example.voice.VoiceEngineController
+import com.example.voice.VoiceServerConfig
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
@@ -40,6 +44,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -203,8 +210,13 @@ data class RocketCrashState(
 @OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModel(
     private val repository: ZikuRepository,
-    private val currentUserId: String
+    private val currentUserId: String,
+    private val voiceEngine: VoiceEngineController = NoOpVoiceEngineController()
 ) : ViewModel() {
+
+    val voiceConnectionState: StateFlow<VoiceConnectionState> = voiceEngine.connectionState
+    val voiceActiveSpeakers: StateFlow<Set<String>> = voiceEngine.activeSpeakers
+    val voiceServerConfig: StateFlow<VoiceServerConfig> = voiceEngine.serverConfig
 
     private val _selectedRoomId = MutableStateFlow<String?>(null)
     val selectedRoomId: StateFlow<String?> = _selectedRoomId.asStateFlow()
@@ -317,6 +329,27 @@ class MainViewModel(
             if (chatId == null) flowOf(emptyList()) else repository.observeDirectMessages(chatId)
         }.toUiStateFlow("DirectMsgs", "Failed to observe messages")
 
+    init {
+        viewModelScope.launch {
+            combine(
+                _selectedRoomId,
+                activeRoomSeatsState
+            ) { roomId, seatsUi ->
+                if (roomId == null) {
+                    false to true
+                } else {
+                    val seats = (seatsUi as? UiState.Success)?.data
+                    val mySeat = seats?.firstOrNull { it.occupantUid == currentUserId }
+                    (mySeat != null) to (mySeat?.muted ?: true)
+                }
+            }
+                .distinctUntilChanged()
+                .collect { (isSeated, isMuted) ->
+                    voiceEngine.syncMicrophone(isSeated = isSeated, isMuted = isMuted)
+                }
+        }
+    }
+
     fun ensureUserInitialized(firebaseUser: FirebaseUser) {
         if (firebaseUser.uid != currentUserId) return
         viewModelScope.launch {
@@ -349,6 +382,23 @@ class MainViewModel(
             crashLoopJob?.isActive == true
         ) return
         _selectedRoomId.value = roomId
+        viewModelScope.launch {
+            repository.ensureTwelveSeatsIfHost(roomId)
+        }
+        viewModelScope.launch {
+            val loadedUser = (userState.value as? UiState.Success)?.data
+                ?: userState.map { (it as? UiState.Success)?.data }.firstOrNull { it != null }
+            if (_selectedRoomId.value == roomId) {
+                val displayName = loadedUser?.displayName?.ifBlank { null }
+                    ?: "Ziku ${loadedUser?.zikuId ?: currentUserId.take(6)}"
+                voiceEngine.connectRoom(
+                    roomId = roomId,
+                    userId = currentUserId,
+                    displayName = displayName,
+                    canPublish = true
+                )
+            }
+        }
         startLuckyFruitLoop(roomId)
         startGreedyLoop(roomId)
         startCrashLoop(roomId)
@@ -367,6 +417,7 @@ class MainViewModel(
     }
 
     fun leaveRoom() {
+        val leavingRoomId = _selectedRoomId.value
         _isRoomMinimized.value = false
         comboExpiryJob?.cancel()
         comboExpiryJob = null
@@ -417,6 +468,12 @@ class MainViewModel(
             )
         }
         _selectedRoomId.value = null
+        viewModelScope.launch {
+            if (leavingRoomId != null) {
+                repository.vacateMySeats(leavingRoomId)
+            }
+            voiceEngine.disconnect()
+        }
     }
 
     fun openDirectChatScreen(chatId: String?) {
@@ -445,6 +502,73 @@ class MainViewModel(
         viewModelScope.launch {
             repository.toggleSeatMute(roomId, seat)
                 .onFailure { _toastEvents.tryEmit(it.message ?: "Mic toggle failed") }
+        }
+    }
+
+    fun toggleSeatLock(roomId: String, seatIndex: Int) {
+        viewModelScope.launch {
+            repository.toggleSeatLock(roomId, seatIndex)
+                .onSuccess { locked ->
+                    _toastEvents.tryEmit(
+                        if (locked) "Seat #${seatIndex + 1} locked by host."
+                        else "Seat #${seatIndex + 1} unlocked."
+                    )
+                }
+                .onFailure { _toastEvents.tryEmit(it.message ?: "Seat lock failed") }
+        }
+    }
+
+    fun hostSetSeatMuted(roomId: String, seatIndex: Int, muted: Boolean) {
+        viewModelScope.launch {
+            repository.hostSetSeatMuted(roomId, seatIndex, muted)
+                .onSuccess {
+                    _toastEvents.tryEmit(
+                        if (muted) "Muted Seat #${seatIndex + 1}."
+                        else "Unmuted Seat #${seatIndex + 1}."
+                    )
+                }
+                .onFailure { _toastEvents.tryEmit(it.message ?: "Seat mute update failed") }
+        }
+    }
+
+    fun kickSeatOccupant(roomId: String, seatIndex: Int) {
+        viewModelScope.launch {
+            repository.kickSeatOccupant(roomId, seatIndex)
+                .onSuccess { _toastEvents.tryEmit("Removed participant from Seat #${seatIndex + 1}.") }
+                .onFailure { _toastEvents.tryEmit(it.message ?: "Could not remove participant") }
+        }
+    }
+
+    fun updateVoiceServerConfig(liveKitUrl: String, tokenEndpoint: String, user: UserPrivate) {
+        voiceEngine.updateServerConfig(liveKitUrl, tokenEndpoint)
+        val roomId = _selectedRoomId.value
+        if (roomId != null) {
+            viewModelScope.launch {
+                voiceEngine.disconnect()
+                voiceEngine.connectRoom(
+                    roomId = roomId,
+                    userId = currentUserId,
+                    displayName = user.displayName.ifBlank { "Ziku ${user.zikuId}" },
+                    canPublish = true
+                )
+            }
+        }
+        _toastEvents.tryEmit(
+            if (tokenEndpoint.trim().isNotEmpty()) "Voice server saved & reconnecting..."
+            else "Custom voice endpoint cleared."
+        )
+    }
+
+    fun retryVoiceConnection(user: UserPrivate) {
+        val roomId = _selectedRoomId.value ?: return
+        viewModelScope.launch {
+            voiceEngine.disconnect()
+            voiceEngine.connectRoom(
+                roomId = roomId,
+                userId = currentUserId,
+                displayName = user.displayName.ifBlank { "Ziku ${user.zikuId}" },
+                canPublish = true
+            )
         }
     }
 
@@ -1273,6 +1397,7 @@ class MainViewModel(
         luckyFruitLoopJob?.cancel()
         greedyLoopJob?.cancel()
         crashLoopJob?.cancel()
+        voiceEngine.release()
         super.onCleared()
     }
 

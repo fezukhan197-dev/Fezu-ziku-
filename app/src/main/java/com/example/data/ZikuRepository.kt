@@ -531,7 +531,7 @@ class ZikuRepository(
         roomRef.set(roomPayload).await()
 
         val batch = db.batch()
-        for (idx in 0..8) {
+        for (idx in 0 until VOICE_ROOM_SEAT_COUNT) {
             val seatRef = roomRef.collection("seats").document(idx.toString())
             val isHostSeat = idx == 0
             batch.set(
@@ -562,13 +562,49 @@ class ZikuRepository(
                 "senderName" to name,
                 "vipLevel" to vip,
                 "svipLevel" to svip,
-                "text" to "Welcome to $title! Tap any empty mic seat to speak or send a Rocket gift!",
+                "text" to "Welcome to $title! Tap any of the 12 mic seats to speak or send a Rocket gift!",
                 "msgType" to "SYSTEM",
                 "createdAt" to FieldValue.serverTimestamp()
             )
         )
         batch.commit().await()
         return roomRef.id
+    }
+
+    suspend fun ensureTwelveSeatsIfHost(roomId: String) {
+        try {
+            val uid = requireUserId()
+            val roomRef = db.collection("rooms").document(roomId)
+            val roomSnap = roomRef.get().await()
+            if (!roomSnap.exists() || roomSnap.getString("hostId") != uid) return
+            val existingSeats = roomRef.collection("seats").get().await()
+            val existingIds = existingSeats.documents.map { it.id }.toSet()
+            val missing = (0 until VOICE_ROOM_SEAT_COUNT).filter { it.toString() !in existingIds }
+            if (missing.isEmpty()) return
+            val batch = db.batch()
+            missing.forEach { idx ->
+                batch.set(
+                    roomRef.collection("seats").document(idx.toString()),
+                    mapOf(
+                        "seatIndex" to idx,
+                        "occupantUid" to "",
+                        "occupantZikuId" to "",
+                        "occupantName" to "",
+                        "occupantPhotoUrl" to "",
+                        "vipLevel" to 0,
+                        "svipLevel" to 0,
+                        "equippedFrame" to "NONE",
+                        "muted" to true,
+                        "locked" to false,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+            batch.commit().await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
     }
 
     suspend fun toggleSeatOccupancy(
@@ -578,36 +614,98 @@ class ZikuRepository(
     ): Result<Unit> {
         return try {
             val uid = requireUserId()
-            val seatRef = db.collection("rooms").document(roomId).collection("seats").document(seat.seatIndex.toString())
-            if (seat.occupantUid.isEmpty()) {
-                seatRef.update(
-                    mapOf(
-                        "occupantUid" to uid,
-                        "occupantZikuId" to user.zikuId,
-                        "occupantName" to user.displayName,
-                        "occupantPhotoUrl" to user.photoUrl,
-                        "vipLevel" to user.vipLevel,
-                        "svipLevel" to user.svipLevel,
-                        "equippedFrame" to user.equippedFrame,
-                        "muted" to false,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            } else if (seat.occupantUid == uid) {
-                seatRef.update(
-                    mapOf(
-                        "occupantUid" to "",
-                        "occupantZikuId" to "",
-                        "occupantName" to "",
-                        "occupantPhotoUrl" to "",
-                        "vipLevel" to 0,
-                        "svipLevel" to 0,
-                        "equippedFrame" to "NONE",
-                        "muted" to true,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+            require(seat.seatIndex in 0 until VOICE_ROOM_SEAT_COUNT) { "Invalid seat index ${seat.seatIndex}." }
+            val roomRef = db.collection("rooms").document(roomId)
+            val seatRefs = (0 until VOICE_ROOM_SEAT_COUNT).map { idx ->
+                roomRef.collection("seats").document(idx.toString())
             }
+
+            db.runTransaction { tx ->
+                val roomSnap = tx.get(roomRef)
+                require(roomSnap.exists()) { "Voice room no longer exists." }
+                require(roomSnap.getBoolean("active") != false) { "Room is paused by moderation." }
+
+                val seatSnaps = seatRefs.map { ref -> tx.get(ref) }
+                val targetSnap = seatSnaps[seat.seatIndex]
+                require(targetSnap.exists()) {
+                    "Seat ${seat.seatIndex + 1} is not initialized yet. Ask the room host to refresh."
+                }
+
+                val targetOccupant = targetSnap.getString("occupantUid") ?: ""
+                val targetLocked = targetSnap.getBoolean("locked") ?: false
+
+                var occupiedCount = seatSnaps.count { !(it.getString("occupantUid").isNullOrEmpty()) }
+
+                if (targetOccupant == uid) {
+                    tx.update(
+                        seatRefs[seat.seatIndex],
+                        mapOf(
+                            "occupantUid" to "",
+                            "occupantZikuId" to "",
+                            "occupantName" to "",
+                            "occupantPhotoUrl" to "",
+                            "vipLevel" to 0,
+                            "svipLevel" to 0,
+                            "equippedFrame" to "NONE",
+                            "muted" to true,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                    occupiedCount = (occupiedCount - 1).coerceAtLeast(1)
+                } else {
+                    if (targetLocked) {
+                        throw IllegalStateException("Seat ${seat.seatIndex + 1} is locked by the host.")
+                    }
+                    if (targetOccupant.isNotEmpty()) {
+                        throw IllegalStateException("Seat ${seat.seatIndex + 1} is already taken.")
+                    }
+
+                    // Vacate any other seat currently occupied by the same user atomically
+                    seatSnaps.forEachIndexed { idx, snap ->
+                        if (idx != seat.seatIndex && snap.exists() && snap.getString("occupantUid") == uid) {
+                            tx.update(
+                                seatRefs[idx],
+                                mapOf(
+                                    "occupantUid" to "",
+                                    "occupantZikuId" to "",
+                                    "occupantName" to "",
+                                    "occupantPhotoUrl" to "",
+                                    "vipLevel" to 0,
+                                    "svipLevel" to 0,
+                                    "equippedFrame" to "NONE",
+                                    "muted" to true,
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            )
+                            occupiedCount = (occupiedCount - 1).coerceAtLeast(0)
+                        }
+                    }
+
+                    tx.update(
+                        seatRefs[seat.seatIndex],
+                        mapOf(
+                            "occupantUid" to uid,
+                            "occupantZikuId" to user.zikuId,
+                            "occupantName" to user.displayName,
+                            "occupantPhotoUrl" to user.photoUrl,
+                            "vipLevel" to user.vipLevel,
+                            "svipLevel" to user.svipLevel,
+                            "equippedFrame" to user.equippedFrame,
+                            "muted" to false,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                    occupiedCount += 1
+                }
+
+                tx.update(
+                    roomRef,
+                    mapOf(
+                        "activeCount" to occupiedCount.coerceAtLeast(1),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -617,18 +715,206 @@ class ZikuRepository(
         }
     }
 
+    suspend fun toggleSeatLock(roomId: String, seatIndex: Int): Result<Boolean> {
+        return try {
+            val uid = requireUserId()
+            require(seatIndex in 1 until VOICE_ROOM_SEAT_COUNT) { "Host seat cannot be locked." }
+            val roomRef = db.collection("rooms").document(roomId)
+            val seatRefs = (0 until VOICE_ROOM_SEAT_COUNT).map { idx ->
+                roomRef.collection("seats").document(idx.toString())
+            }
+            val nowLocked = db.runTransaction { tx ->
+                val roomSnap = tx.get(roomRef)
+                require(roomSnap.exists()) { "Room not found." }
+                require(roomSnap.getString("hostId") == uid) { "Only the room host can lock or unlock seats." }
+                val seatSnaps = seatRefs.map { tx.get(it) }
+                val targetSnap = seatSnaps[seatIndex]
+                require(targetSnap.exists()) { "Seat does not exist." }
+
+                val nextLocked = !(targetSnap.getBoolean("locked") ?: false)
+                val wasOccupied = !(targetSnap.getString("occupantUid").isNullOrEmpty())
+                val occupiedCount = seatSnaps.count { !(it.getString("occupantUid").isNullOrEmpty()) }
+
+                val updates = mutableMapOf<String, Any>(
+                    "locked" to nextLocked,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (nextLocked && wasOccupied) {
+                    updates["occupantUid"] = ""
+                    updates["occupantZikuId"] = ""
+                    updates["occupantName"] = ""
+                    updates["occupantPhotoUrl"] = ""
+                    updates["vipLevel"] = 0
+                    updates["svipLevel"] = 0
+                    updates["equippedFrame"] = "NONE"
+                    updates["muted"] = true
+                    tx.update(
+                        roomRef,
+                        mapOf(
+                            "activeCount" to (occupiedCount - 1).coerceAtLeast(1),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+                tx.update(seatRefs[seatIndex], updates)
+                nextLocked
+            }.await()
+            Result.success(nowLocked)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, "rooms/$roomId/seats/$seatIndex")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun hostSetSeatMuted(roomId: String, seatIndex: Int, muted: Boolean): Result<Unit> {
+        return try {
+            val uid = requireUserId()
+            require(seatIndex in 0 until VOICE_ROOM_SEAT_COUNT) { "Invalid seat." }
+            val roomRef = db.collection("rooms").document(roomId)
+            val seatRef = roomRef.collection("seats").document(seatIndex.toString())
+            db.runTransaction { tx ->
+                val roomSnap = tx.get(roomRef)
+                val seatSnap = tx.get(seatRef)
+                require(roomSnap.exists() && seatSnap.exists()) { "Seat not found." }
+                require(roomSnap.getString("hostId") == uid) { "Only the room host can mute participants." }
+                tx.update(
+                    seatRef,
+                    mapOf(
+                        "muted" to muted,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, "rooms/$roomId/seats/$seatIndex")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun kickSeatOccupant(roomId: String, seatIndex: Int): Result<Unit> {
+        return try {
+            val uid = requireUserId()
+            require(seatIndex in 1 until VOICE_ROOM_SEAT_COUNT) { "Host cannot kick themselves." }
+            val roomRef = db.collection("rooms").document(roomId)
+            val seatRefs = (0 until VOICE_ROOM_SEAT_COUNT).map { idx ->
+                roomRef.collection("seats").document(idx.toString())
+            }
+            db.runTransaction { tx ->
+                val roomSnap = tx.get(roomRef)
+                require(roomSnap.exists()) { "Room not found." }
+                require(roomSnap.getString("hostId") == uid) { "Only the room host can remove seated guests." }
+                val seatSnaps = seatRefs.map { tx.get(it) }
+                val targetSnap = seatSnaps[seatIndex]
+                require(targetSnap.exists()) { "Seat not found." }
+                val occupant = targetSnap.getString("occupantUid") ?: ""
+                if (occupant.isNotEmpty()) {
+                    val occupiedCount = seatSnaps.count { !(it.getString("occupantUid").isNullOrEmpty()) }
+                    tx.update(
+                        seatRefs[seatIndex],
+                        mapOf(
+                            "occupantUid" to "",
+                            "occupantZikuId" to "",
+                            "occupantName" to "",
+                            "occupantPhotoUrl" to "",
+                            "vipLevel" to 0,
+                            "svipLevel" to 0,
+                            "equippedFrame" to "NONE",
+                            "muted" to true,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                    tx.update(
+                        roomRef,
+                        mapOf(
+                            "activeCount" to (occupiedCount - 1).coerceAtLeast(1),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, "rooms/$roomId/seats/$seatIndex")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun vacateMySeats(roomId: String): Result<Unit> {
+        return try {
+            val uid = requireUserId()
+            val roomRef = db.collection("rooms").document(roomId)
+            val seatRefs = (0 until VOICE_ROOM_SEAT_COUNT).map { idx ->
+                roomRef.collection("seats").document(idx.toString())
+            }
+            db.runTransaction { tx ->
+                val roomSnap = tx.get(roomRef)
+                if (!roomSnap.exists()) return@runTransaction
+                val seatSnaps = seatRefs.map { tx.get(it) }
+                var occupiedCount = seatSnaps.count { !(it.getString("occupantUid").isNullOrEmpty()) }
+                var vacatedAny = false
+                seatSnaps.forEachIndexed { idx, snap ->
+                    if (snap.exists() && snap.getString("occupantUid") == uid) {
+                        tx.update(
+                            seatRefs[idx],
+                            mapOf(
+                                "occupantUid" to "",
+                                "occupantZikuId" to "",
+                                "occupantName" to "",
+                                "occupantPhotoUrl" to "",
+                                "vipLevel" to 0,
+                                "svipLevel" to 0,
+                                "equippedFrame" to "NONE",
+                                "muted" to true,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        )
+                        occupiedCount = (occupiedCount - 1).coerceAtLeast(0)
+                        vacatedAny = true
+                    }
+                }
+                if (vacatedAny) {
+                    tx.update(
+                        roomRef,
+                        mapOf(
+                            "activeCount" to occupiedCount.coerceAtLeast(1),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            Result.success(Unit)
+        }
+    }
+
     suspend fun toggleSeatMute(roomId: String, seat: RoomSeat): Result<Unit> {
         return try {
             val uid = requireUserId()
-            check(seat.occupantUid == uid) { "You can only mute/unmute your own mic seat." }
-            db.collection("rooms").document(roomId)
+            val seatRef = db.collection("rooms").document(roomId)
                 .collection("seats").document(seat.seatIndex.toString())
-                .update(
+            db.runTransaction { tx ->
+                val snap = tx.get(seatRef)
+                require(snap.exists()) { "Mic seat not found." }
+                require(snap.getString("occupantUid") == uid) { "You can only mute/unmute your own mic seat." }
+                val currentMuted = snap.getBoolean("muted") ?: true
+                tx.update(
+                    seatRef,
                     mapOf(
-                        "muted" to !seat.muted,
+                        "muted" to !currentMuted,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                ).await()
+                )
+            }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1010,38 +1296,44 @@ class ZikuRepository(
     suspend fun rechargeWalletPackage(user: UserPrivate, pkg: WalletPackage): Result<Unit> {
         return try {
             val uid = requireUserId()
-            val batch = db.batch()
             val userRef = db.collection("users").document(uid)
-            batch.update(
-                userRef,
-                mapOf(
-                    "coins" to user.coins + pkg.coins,
-                    "updatedAt" to FieldValue.serverTimestamp()
+            val txRef = userRef.collection("transactions").document()
+            val notifRef = userRef.collection("notifications").document()
+            db.runTransaction { tx ->
+                val snap = tx.get(userRef)
+                require(snap.exists()) { "User account not found." }
+                val currentCoins = snap.getLong("coins") ?: 0L
+                val zikuId = (snap.getString("zikuId") ?: user.zikuId).ifBlank { "100000" }
+                tx.update(
+                    userRef,
+                    mapOf(
+                        "coins" to currentCoins + pkg.coins,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
-            batch.set(
-                userRef.collection("transactions").document(),
-                mapOf(
-                    "userId" to uid,
-                    "title" to "Wallet Recharge ₹${pkg.priceInr} (${pkg.label})",
-                    "amountCoins" to pkg.coins,
-                    "amountInr" to pkg.priceInr,
-                    "txType" to "RECHARGE",
-                    "createdAt" to FieldValue.serverTimestamp()
+                tx.set(
+                    txRef,
+                    mapOf(
+                        "userId" to uid,
+                        "title" to "Wallet Recharge ₹${pkg.priceInr} (${pkg.label})",
+                        "amountCoins" to pkg.coins,
+                        "amountInr" to pkg.priceInr,
+                        "txType" to "RECHARGE",
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
-            batch.set(
-                userRef.collection("notifications").document(),
-                mapOf(
-                    "userId" to uid,
-                    "title" to "Wallet Credited: ${pkg.label}",
-                    "body" to "₹${pkg.priceInr} pack credited ${formatIndianCoins(pkg.coins)} coins to ID ${user.zikuId}.",
-                    "category" to "REWARD",
-                    "unread" to true,
-                    "createdAt" to FieldValue.serverTimestamp()
+                tx.set(
+                    notifRef,
+                    mapOf(
+                        "userId" to uid,
+                        "title" to "Wallet Credited: ${pkg.label}",
+                        "body" to "₹${pkg.priceInr} pack credited ${formatIndianCoins(pkg.coins)} coins to ID $zikuId.",
+                        "category" to "REWARD",
+                        "unread" to true,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
-            batch.commit().await()
+            }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1054,47 +1346,58 @@ class ZikuRepository(
     suspend fun unlockAndEquipTier(user: UserPrivate, spec: VipTierSpec): Result<Unit> {
         return try {
             val uid = requireUserId()
-            val alreadyUnlocked = if (spec.isSvip) user.svipLevel >= spec.level else user.vipLevel >= spec.level
-            val cost = if (alreadyUnlocked) 0L else spec.unlockCostCoins
-            require(user.coins >= cost) { "Need ${formatIndianCoins(cost)} coins to unlock ${spec.badgeText}." }
-
-            val newVip = if (!spec.isSvip) maxOf(user.vipLevel, spec.level) else user.vipLevel
-            val newSvip = if (spec.isSvip) maxOf(user.svipLevel, spec.level) else user.svipLevel
-            val batch = db.batch()
             val userRef = db.collection("users").document(uid)
-            batch.update(
-                userRef,
-                mapOf(
-                    "coins" to user.coins - cost,
-                    "vipLevel" to newVip,
-                    "svipLevel" to newSvip,
-                    "equippedFrame" to spec.code,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            )
-            batch.update(
-                db.collection("public_profiles").document(uid),
-                mapOf(
-                    "vipLevel" to newVip,
-                    "svipLevel" to newSvip,
-                    "equippedFrame" to spec.code,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            )
-            if (cost > 0L) {
-                batch.set(
-                    userRef.collection("transactions").document(),
+            val profileRef = db.collection("public_profiles").document(uid)
+            val txRef = userRef.collection("transactions").document()
+
+            db.runTransaction { tx ->
+                val snap = tx.get(userRef)
+                require(snap.exists()) { "User account not found." }
+                val currentCoins = snap.getLong("coins") ?: 0L
+                val currentVip = (snap.getLong("vipLevel") ?: 0L).toInt()
+                val currentSvip = (snap.getLong("svipLevel") ?: 0L).toInt()
+
+                val alreadyUnlocked = if (spec.isSvip) currentSvip >= spec.level else currentVip >= spec.level
+                val cost = if (alreadyUnlocked) 0L else spec.unlockCostCoins
+                if (currentCoins < cost) {
+                    throw IllegalStateException("Need ${formatIndianCoins(cost)} coins to unlock ${spec.badgeText}.")
+                }
+
+                val newVip = if (!spec.isSvip) maxOf(currentVip, spec.level) else currentVip
+                val newSvip = if (spec.isSvip) maxOf(currentSvip, spec.level) else currentSvip
+                tx.update(
+                    userRef,
                     mapOf(
-                        "userId" to uid,
-                        "title" to "Unlocked ${spec.badgeText} — ${spec.title}",
-                        "amountCoins" to -cost,
-                        "amountInr" to 0,
-                        "txType" to "VIP_UNLOCK",
-                        "createdAt" to FieldValue.serverTimestamp()
+                        "coins" to currentCoins - cost,
+                        "vipLevel" to newVip,
+                        "svipLevel" to newSvip,
+                        "equippedFrame" to spec.code,
+                        "updatedAt" to FieldValue.serverTimestamp()
                     )
                 )
-            }
-            batch.commit().await()
+                tx.update(
+                    profileRef,
+                    mapOf(
+                        "vipLevel" to newVip,
+                        "svipLevel" to newSvip,
+                        "equippedFrame" to spec.code,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                if (cost > 0L) {
+                    tx.set(
+                        txRef,
+                        mapOf(
+                            "userId" to uid,
+                            "title" to "Unlocked ${spec.badgeText} — ${spec.title}",
+                            "amountCoins" to -cost,
+                            "amountInr" to 0,
+                            "txType" to "VIP_UNLOCK",
+                            "createdAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+            }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1107,25 +1410,30 @@ class ZikuRepository(
     suspend fun gainActivityXp(user: UserPrivate, xpBoost: Long = 500L): Result<Int> {
         return try {
             val uid = requireUserId()
-            val newXp = user.xp + xpBoost
-            val newLevel = calculateLevelFromXp(newXp)
-            val batch = db.batch()
-            batch.update(
-                db.collection("users").document(uid),
-                mapOf(
-                    "xp" to newXp,
-                    "userLevel" to newLevel,
-                    "updatedAt" to FieldValue.serverTimestamp()
+            val userRef = db.collection("users").document(uid)
+            val profileRef = db.collection("public_profiles").document(uid)
+            val newLevel = db.runTransaction { tx ->
+                val snap = tx.get(userRef)
+                val currentXp = snap.getLong("xp") ?: 0L
+                val updatedXp = currentXp + xpBoost
+                val updatedLevel = calculateLevelFromXp(updatedXp)
+                tx.update(
+                    userRef,
+                    mapOf(
+                        "xp" to updatedXp,
+                        "userLevel" to updatedLevel,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
-            batch.update(
-                db.collection("public_profiles").document(uid),
-                mapOf(
-                    "userLevel" to newLevel,
-                    "updatedAt" to FieldValue.serverTimestamp()
+                tx.update(
+                    profileRef,
+                    mapOf(
+                        "userLevel" to updatedLevel,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
-            batch.commit().await()
+                updatedLevel
+            }.await()
             Result.success(newLevel)
         } catch (e: CancellationException) {
             throw e
@@ -1139,44 +1447,58 @@ class ZikuRepository(
         return try {
             val uid = requireUserId()
             require(milestoneLevel in 10..100 && milestoneLevel % 10 == 0) { "Invalid milestone level" }
-            require(user.userLevel >= milestoneLevel) { "Reach Level $milestoneLevel first!" }
-            require(!user.claimedMilestones.contains(milestoneLevel)) { "Reward already claimed!" }
-
             val rewardCoins = 10_000_000L // 1 Crore Coins
-            val updatedMilestones = (user.claimedMilestones + milestoneLevel).distinct().sorted()
-            val batch = db.batch()
             val userRef = db.collection("users").document(uid)
-            batch.update(
-                userRef,
-                mapOf(
-                    "coins" to user.coins + rewardCoins,
-                    "claimedMilestones" to updatedMilestones,
-                    "updatedAt" to FieldValue.serverTimestamp()
+            val txRef = userRef.collection("transactions").document()
+            val notifRef = userRef.collection("notifications").document()
+
+            db.runTransaction { tx ->
+                val snap = tx.get(userRef)
+                require(snap.exists()) { "User account not found." }
+                val currentCoins = snap.getLong("coins") ?: 0L
+                val currentLevel = (snap.getLong("userLevel") ?: 1L).toInt()
+                @Suppress("UNCHECKED_CAST")
+                val claimed = (snap.get("claimedMilestones") as? List<Number>)?.map { it.toInt() } ?: emptyList()
+
+                if (currentLevel < milestoneLevel) {
+                    throw IllegalStateException("Reach Level $milestoneLevel first!")
+                }
+                if (claimed.contains(milestoneLevel)) {
+                    throw IllegalStateException("Reward already claimed!")
+                }
+
+                val updatedMilestones = (claimed + milestoneLevel).distinct().sorted()
+                tx.update(
+                    userRef,
+                    mapOf(
+                        "coins" to currentCoins + rewardCoins,
+                        "claimedMilestones" to updatedMilestones,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
-            batch.set(
-                userRef.collection("transactions").document(),
-                mapOf(
-                    "userId" to uid,
-                    "title" to "Level $milestoneLevel Milestone (1 Crore Coins)",
-                    "amountCoins" to rewardCoins,
-                    "amountInr" to 0,
-                    "txType" to "LEVEL_REWARD",
-                    "createdAt" to FieldValue.serverTimestamp()
+                tx.set(
+                    txRef,
+                    mapOf(
+                        "userId" to uid,
+                        "title" to "Level $milestoneLevel Milestone (1 Crore Coins)",
+                        "amountCoins" to rewardCoins,
+                        "amountInr" to 0,
+                        "txType" to "LEVEL_REWARD",
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
-            batch.set(
-                userRef.collection("notifications").document(),
-                mapOf(
-                    "userId" to uid,
-                    "title" to "Level $milestoneLevel Milestone Claimed!",
-                    "body" to "1 Crore Coins (1,00,00,000) have been added to your Ziku Wallet!",
-                    "category" to "REWARD",
-                    "unread" to true,
-                    "createdAt" to FieldValue.serverTimestamp()
+                tx.set(
+                    notifRef,
+                    mapOf(
+                        "userId" to uid,
+                        "title" to "Level $milestoneLevel Milestone Claimed!",
+                        "body" to "1 Crore Coins (1,00,00,000) have been added to your Ziku Wallet!",
+                        "category" to "REWARD",
+                        "unread" to true,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
-            batch.commit().await()
+            }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1212,13 +1534,20 @@ class ZikuRepository(
     suspend fun recordInviteShare(user: UserPrivate): Result<Unit> {
         return try {
             val uid = requireUserId()
-            db.collection("users").document(uid).update(
-                mapOf(
-                    "invitedCount" to user.invitedCount + 1,
-                    "coins" to user.coins + 100_000L,
-                    "updatedAt" to FieldValue.serverTimestamp()
+            val userRef = db.collection("users").document(uid)
+            db.runTransaction { tx ->
+                val snap = tx.get(userRef)
+                val currentCoins = snap.getLong("coins") ?: 0L
+                val currentInvited = (snap.getLong("invitedCount") ?: 0L).toInt()
+                tx.update(
+                    userRef,
+                    mapOf(
+                        "invitedCount" to currentInvited + 1,
+                        "coins" to currentCoins + 100_000L,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            ).await()
+            }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1324,55 +1653,66 @@ class ZikuRepository(
     suspend fun buyStoreItem(user: UserPrivate, item: StoreItemSpec): Result<Unit> {
         return try {
             val uid = requireUserId()
-            val alreadyOwned = when (item.category) {
-                StoreCategory.VEHICLE -> user.ownedVehicles.contains(item.id)
-                StoreCategory.AVATAR_FRAME -> user.ownedFrames.contains(item.id)
-                StoreCategory.THEME -> user.ownedThemes.contains(item.id)
-            }
-            val cost = if (alreadyOwned) 0L else item.coinPrice
-            require(user.coins >= cost) { "Need ${formatIndianCoins(cost)} coins to buy ${item.name}!" }
-
-            val batch = db.batch()
             val userRef = db.collection("users").document(uid)
-            val updates = mutableMapOf<String, Any>(
-                "coins" to user.coins - cost,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            when (item.category) {
-                StoreCategory.VEHICLE -> {
-                    updates["ownedVehicles"] = (user.ownedVehicles + item.id).distinct().take(50)
-                    updates["equippedVehicle"] = item.id
+            val profileRef = db.collection("public_profiles").document(uid)
+            val txRef = userRef.collection("transactions").document()
+
+            db.runTransaction { tx ->
+                val snap = tx.get(userRef)
+                require(snap.exists()) { "User account not found." }
+                val currentCoins = snap.getLong("coins") ?: 0L
+                val ownedField = when (item.category) {
+                    StoreCategory.VEHICLE -> "ownedVehicles"
+                    StoreCategory.AVATAR_FRAME -> "ownedFrames"
+                    StoreCategory.THEME -> "ownedThemes"
                 }
-                StoreCategory.AVATAR_FRAME -> {
-                    updates["ownedFrames"] = (user.ownedFrames + item.id).distinct().take(50)
-                    updates["equippedFrame"] = item.id
+                @Suppress("UNCHECKED_CAST")
+                val ownedList = (snap.get(ownedField) as? List<String>) ?: emptyList()
+                val alreadyOwned = ownedList.contains(item.id)
+                val cost = if (alreadyOwned) 0L else item.coinPrice
+                if (currentCoins < cost) {
+                    throw IllegalStateException("Need ${formatIndianCoins(cost)} coins to buy ${item.name}!")
                 }
-                StoreCategory.THEME -> {
-                    updates["ownedThemes"] = (user.ownedThemes + item.id).distinct().take(50)
-                    updates["equippedTheme"] = item.id
-                }
-            }
-            batch.update(userRef, updates)
-            if (item.category == StoreCategory.AVATAR_FRAME) {
-                batch.update(
-                    db.collection("public_profiles").document(uid),
-                    mapOf("equippedFrame" to item.id, "updatedAt" to FieldValue.serverTimestamp())
+
+                val updates = mutableMapOf<String, Any>(
+                    "coins" to currentCoins - cost,
+                    "updatedAt" to FieldValue.serverTimestamp()
                 )
-            }
-            if (cost > 0L) {
-                batch.set(
-                    userRef.collection("transactions").document(),
-                    mapOf(
-                        "userId" to uid,
-                        "title" to "Store Purchase: ${item.name} (${item.durationLabel})",
-                        "amountCoins" to -cost,
-                        "amountInr" to 0,
-                        "txType" to "STORE_BUY",
-                        "createdAt" to FieldValue.serverTimestamp()
+                when (item.category) {
+                    StoreCategory.VEHICLE -> {
+                        updates["ownedVehicles"] = (ownedList + item.id).distinct().take(50)
+                        updates["equippedVehicle"] = item.id
+                    }
+                    StoreCategory.AVATAR_FRAME -> {
+                        updates["ownedFrames"] = (ownedList + item.id).distinct().take(50)
+                        updates["equippedFrame"] = item.id
+                    }
+                    StoreCategory.THEME -> {
+                        updates["ownedThemes"] = (ownedList + item.id).distinct().take(50)
+                        updates["equippedTheme"] = item.id
+                    }
+                }
+                tx.update(userRef, updates)
+                if (item.category == StoreCategory.AVATAR_FRAME) {
+                    tx.update(
+                        profileRef,
+                        mapOf("equippedFrame" to item.id, "updatedAt" to FieldValue.serverTimestamp())
                     )
-                )
-            }
-            batch.commit().await()
+                }
+                if (cost > 0L) {
+                    tx.set(
+                        txRef,
+                        mapOf(
+                            "userId" to uid,
+                            "title" to "Store Purchase: ${item.name} (${item.durationLabel})",
+                            "amountCoins" to -cost,
+                            "amountInr" to 0,
+                            "txType" to "STORE_BUY",
+                            "createdAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+            }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1385,40 +1725,49 @@ class ZikuRepository(
     suspend fun sendStoreGift(user: UserPrivate, item: StoreItemSpec, target: PublicProfile): Result<Unit> {
         return try {
             val uid = requireUserId()
-            require(user.coins >= item.coinPrice) { "Need ${formatIndianCoins(item.coinPrice)} coins to send ${item.name}!" }
-            val batch = db.batch()
             val userRef = db.collection("users").document(uid)
-            batch.update(
-                userRef,
-                mapOf(
-                    "coins" to user.coins - item.coinPrice,
-                    "followingCount" to user.followingCount + 1,
-                    "updatedAt" to FieldValue.serverTimestamp()
+            val txRef = userRef.collection("transactions").document()
+            val notifRef = userRef.collection("notifications").document()
+
+            db.runTransaction { tx ->
+                val snap = tx.get(userRef)
+                require(snap.exists()) { "User account not found." }
+                val currentCoins = snap.getLong("coins") ?: 0L
+                val currentFollowing = (snap.getLong("followingCount") ?: 0L).toInt()
+                if (currentCoins < item.coinPrice) {
+                    throw IllegalStateException("Need ${formatIndianCoins(item.coinPrice)} coins to send ${item.name}!")
+                }
+                tx.update(
+                    userRef,
+                    mapOf(
+                        "coins" to currentCoins - item.coinPrice,
+                        "followingCount" to currentFollowing + 1,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
-            batch.set(
-                userRef.collection("transactions").document(),
-                mapOf(
-                    "userId" to uid,
-                    "title" to "Sent Store Gift: ${item.name} to ${target.displayName}",
-                    "amountCoins" to -item.coinPrice,
-                    "amountInr" to 0,
-                    "txType" to "GIFT_SENT",
-                    "createdAt" to FieldValue.serverTimestamp()
+                tx.set(
+                    txRef,
+                    mapOf(
+                        "userId" to uid,
+                        "title" to "Sent Store Gift: ${item.name} to ${target.displayName}",
+                        "amountCoins" to -item.coinPrice,
+                        "amountInr" to 0,
+                        "txType" to "GIFT_SENT",
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
-            batch.set(
-                userRef.collection("notifications").document(),
-                mapOf(
-                    "userId" to uid,
-                    "title" to "Store Gift Delivered!",
-                    "body" to "You gifted ${item.name} (${item.durationLabel}) to ${target.displayName} (ID ${target.zikuId}).",
-                    "category" to "REWARD",
-                    "unread" to true,
-                    "createdAt" to FieldValue.serverTimestamp()
+                tx.set(
+                    notifRef,
+                    mapOf(
+                        "userId" to uid,
+                        "title" to "Store Gift Delivered!",
+                        "body" to "You gifted ${item.name} (${item.durationLabel}) to ${target.displayName} (ID ${target.zikuId}).",
+                        "category" to "REWARD",
+                        "unread" to true,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
-            batch.commit().await()
+            }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1511,18 +1860,30 @@ class ZikuRepository(
     suspend fun upgradeCpLevel(user: UserPrivate): Result<Int> {
         return try {
             val uid = requireUserId()
-            require(user.cpPartnerUid.isNotBlank()) { "Bind a CP partner first!" }
-            require(user.cpLevel < 4) { "CP Level is already at Max (Lv.4)!" }
             val cost = 100_000L
-            require(user.coins >= cost) { "Need ${formatIndianCoins(cost)} coins to bless CP Heart!" }
-            val nextLevel = (user.cpLevel + 1).coerceAtMost(4)
-            db.collection("users").document(uid).update(
-                mapOf(
-                    "coins" to user.coins - cost,
-                    "cpLevel" to nextLevel,
-                    "updatedAt" to FieldValue.serverTimestamp()
+            val userRef = db.collection("users").document(uid)
+            val nextLevel = db.runTransaction { tx ->
+                val snap = tx.get(userRef)
+                require(snap.exists()) { "User account not found." }
+                val partner = snap.getString("cpPartnerUid") ?: ""
+                require(partner.isNotBlank()) { "Bind a CP partner first!" }
+                val currentCp = (snap.getLong("cpLevel") ?: 0L).toInt()
+                require(currentCp < 4) { "CP Level is already at Max (Lv.4)!" }
+                val currentCoins = snap.getLong("coins") ?: 0L
+                if (currentCoins < cost) {
+                    throw IllegalStateException("Need ${formatIndianCoins(cost)} coins to bless CP Heart!")
+                }
+                val updated = (currentCp + 1).coerceAtMost(4)
+                tx.update(
+                    userRef,
+                    mapOf(
+                        "coins" to currentCoins - cost,
+                        "cpLevel" to updated,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            ).await()
+                updated
+            }.await()
             Result.success(nextLevel)
         } catch (e: CancellationException) {
             throw e
@@ -1633,44 +1994,52 @@ class ZikuRepository(
             val normalized = rawKey.trim().uppercase()
             val promo = ZikuCatalog.validCdKeys[normalized]
                 ?: throw IllegalArgumentException("Invalid CD-KEY. Try ZIKU2026 or PARTY100K")
-            require(!user.redeemedCdKeys.contains(promo.code)) {
-                "CD-KEY ${promo.code} already redeemed!"
-            }
 
-            val updatedKeys = (user.redeemedCdKeys + promo.code).take(30)
-            val batch = db.batch()
             val userRef = db.collection("users").document(uid)
-            batch.update(
-                userRef,
-                mapOf(
-                    "coins" to user.coins + promo.bonusCoins,
-                    "redeemedCdKeys" to updatedKeys,
-                    "updatedAt" to FieldValue.serverTimestamp()
+            val txRef = userRef.collection("transactions").document()
+            val notifRef = userRef.collection("notifications").document()
+
+            db.runTransaction { tx ->
+                val snap = tx.get(userRef)
+                require(snap.exists()) { "User account not found." }
+                val currentCoins = snap.getLong("coins") ?: 0L
+                @Suppress("UNCHECKED_CAST")
+                val redeemed = (snap.get("redeemedCdKeys") as? List<String>) ?: emptyList()
+                if (redeemed.contains(promo.code)) {
+                    throw IllegalStateException("CD-KEY ${promo.code} already redeemed!")
+                }
+                val updatedKeys = (redeemed + promo.code).take(30)
+                tx.update(
+                    userRef,
+                    mapOf(
+                        "coins" to currentCoins + promo.bonusCoins,
+                        "redeemedCdKeys" to updatedKeys,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
-            batch.set(
-                userRef.collection("transactions").document(),
-                mapOf(
-                    "userId" to uid,
-                    "title" to "CD-KEY Redeemed: ${promo.code}",
-                    "amountCoins" to promo.bonusCoins,
-                    "amountInr" to 0,
-                    "txType" to "CDKEY_REDEEM",
-                    "createdAt" to FieldValue.serverTimestamp()
+                tx.set(
+                    txRef,
+                    mapOf(
+                        "userId" to uid,
+                        "title" to "CD-KEY Redeemed: ${promo.code}",
+                        "amountCoins" to promo.bonusCoins,
+                        "amountInr" to 0,
+                        "txType" to "CDKEY_REDEEM",
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
-            batch.set(
-                userRef.collection("notifications").document(),
-                mapOf(
-                    "userId" to uid,
-                    "title" to "CD-KEY Reward Credited!",
-                    "body" to "${promo.title}: +${formatIndianCoins(promo.bonusCoins)} Coins added to your wallet!",
-                    "category" to "REWARD",
-                    "unread" to true,
-                    "createdAt" to FieldValue.serverTimestamp()
+                tx.set(
+                    notifRef,
+                    mapOf(
+                        "userId" to uid,
+                        "title" to "CD-KEY Reward Credited!",
+                        "body" to "${promo.title}: +${formatIndianCoins(promo.bonusCoins)} Coins added to your wallet!",
+                        "category" to "REWARD",
+                        "unread" to true,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
-            batch.commit().await()
+            }.await()
             Result.success(promo)
         } catch (e: CancellationException) {
             throw e
@@ -1884,7 +2253,7 @@ class ZikuRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
-            if (!activeRoomId.isNullOrBlank() && mySeatIndex != null && mySeatIndex in 0..8) {
+            if (!activeRoomId.isNullOrBlank() && mySeatIndex != null && mySeatIndex in 0 until VOICE_ROOM_SEAT_COUNT) {
                 batch.update(
                     db.collection("rooms").document(activeRoomId)
                         .collection("seats").document(mySeatIndex.toString()),

@@ -87,6 +87,8 @@ import com.example.data.ZikuCatalog
 import com.example.data.formatIndianCoins
 import com.example.ui.GiftBannerStripEvent
 import com.example.ui.RoomEffectsSettings
+import com.example.voice.VoiceConnectionState
+import com.example.voice.VoiceServerConfig
 import com.example.ui.theme.ZikuAmber
 import com.example.ui.theme.ZikuCardElevated
 import com.example.ui.theme.ZikuCardSurface
@@ -209,6 +211,10 @@ fun RoomSettingsBottomSheet(
     room: VoiceRoom,
     user: UserPrivate,
     effectsSettings: RoomEffectsSettings,
+    voiceConnectionState: VoiceConnectionState = VoiceConnectionState.Idle,
+    voiceServerConfig: VoiceServerConfig = VoiceServerConfig(),
+    onSaveVoiceServerConfig: (liveKitUrl: String, tokenEndpoint: String) -> Unit = { _, _ -> },
+    onRetryVoiceConnection: () -> Unit = {},
     onToggleGiftBannerStrip: () -> Unit,
     onToggleGiftAnimations: () -> Unit,
     onToggleRocketEffects: () -> Unit,
@@ -226,6 +232,12 @@ fun RoomSettingsBottomSheet(
     var editedTitle by remember(room.id, room.title) { mutableStateOf(room.title) }
     var editedCountry by remember(room.id, room.country) { mutableStateOf(room.country) }
     var editedCategory by remember(room.id, room.category) { mutableStateOf(room.category) }
+    var editedLiveKitUrl by remember(voiceServerConfig.liveKitUrl) {
+        mutableStateOf(voiceServerConfig.liveKitUrl)
+    }
+    var editedTokenEndpoint by remember(voiceServerConfig.tokenEndpoint) {
+        mutableStateOf(voiceServerConfig.tokenEndpoint)
+    }
 
     val countryChoices = remember {
         ZikuCatalog.countries.filter { !it.name.equals("All", ignoreCase = true) }
@@ -452,6 +464,142 @@ fun RoomSettingsBottomSheet(
                                 .testTag("room_settings_save_host_button")
                         ) {
                             Text("Save Room Info", fontWeight = FontWeight.ExtraBold)
+                        }
+                    }
+                }
+            }
+
+            // Real-Time Voice Server (LiveKit)
+            Surface(
+                color = ZikuCardSurface,
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(
+                    1.dp,
+                    when (voiceConnectionState) {
+                        is VoiceConnectionState.Connected -> ZikuEmerald.copy(alpha = 0.55f)
+                        is VoiceConnectionState.Error -> ZikuRuby.copy(alpha = 0.55f)
+                        else -> ZikuCyan.copy(alpha = 0.35f)
+                    }
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Real-Time Voice (LiveKit)",
+                            color = ZikuGold,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 14.sp
+                        )
+                        val (statusText, statusColor) = when (voiceConnectionState) {
+                            is VoiceConnectionState.Connected ->
+                                (if (voiceConnectionState.isMicPublishing) "LIVE • MIC ON" else "CONNECTED") to ZikuEmerald
+                            is VoiceConnectionState.Connecting -> "CONNECTING..." to ZikuCyan
+                            is VoiceConnectionState.Reconnecting -> "RECONNECTING..." to ZikuAmber
+                            is VoiceConnectionState.Unconfigured -> "SETUP NEEDED" to ZikuAmber
+                            is VoiceConnectionState.Error -> "ERROR" to ZikuRuby
+                            VoiceConnectionState.Idle -> "IDLE" to Color.White.copy(alpha = 0.7f)
+                        }
+                        Surface(
+                            color = statusColor.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, statusColor)
+                        ) {
+                            Text(
+                                text = statusText,
+                                color = statusColor,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+
+                    val statusHint = when (voiceConnectionState) {
+                        is VoiceConnectionState.Connected ->
+                            "${voiceConnectionState.participantCount} participant(s) on audio • ${voiceConnectionState.serverUrl}"
+                        is VoiceConnectionState.Unconfigured -> voiceConnectionState.reason
+                        is VoiceConnectionState.Error -> voiceConnectionState.message
+                        is VoiceConnectionState.Connecting -> "Negotiating room audio token..."
+                        is VoiceConnectionState.Reconnecting -> "Reconnecting WebRTC audio..."
+                        VoiceConnectionState.Idle -> "Configure your HTTPS token endpoint for cross-device voice."
+                    }
+                    Text(
+                        text = statusHint,
+                        color = Color.White.copy(alpha = 0.75f),
+                        fontSize = 11.sp
+                    )
+
+                    OutlinedTextField(
+                        value = editedTokenEndpoint,
+                        onValueChange = { if (it.length <= 250) editedTokenEndpoint = it },
+                        label = { Text("Token Endpoint (HTTPS)") },
+                        placeholder = { Text("https://.../createLiveKitToken") },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ZikuCyan,
+                            unfocusedBorderColor = ZikuCardElevated,
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("room_voice_token_endpoint_input")
+                    )
+
+                    OutlinedTextField(
+                        value = editedLiveKitUrl,
+                        onValueChange = { if (it.length <= 200) editedLiveKitUrl = it },
+                        label = { Text("LiveKit Server URL (Optional if returned by token)") },
+                        placeholder = { Text("wss://your-project.livekit.cloud") },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ZikuCyan,
+                            unfocusedBorderColor = ZikuCardElevated,
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("room_voice_url_input")
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { onSaveVoiceServerConfig(editedLiveKitUrl, editedTokenEndpoint) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ZikuEmerald,
+                                contentColor = ZikuObsidian
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp)
+                                .testTag("room_save_voice_config_button")
+                        ) {
+                            Text("Save & Connect Voice", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                        }
+                        if (voiceServerConfig.isConfigured) {
+                            OutlinedButton(
+                                onClick = onRetryVoiceConnection,
+                                border = BorderStroke(1.dp, ZikuCyan),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .height(46.dp)
+                                    .testTag("room_retry_voice_button")
+                            ) {
+                                Text("Reconnect", color = ZikuCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
                         }
                     }
                 }

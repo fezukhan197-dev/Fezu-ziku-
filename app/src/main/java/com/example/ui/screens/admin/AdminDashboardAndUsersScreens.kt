@@ -131,7 +131,7 @@ fun AdminDashboardContent(
                             AdminStatCard(
                                 title = "Voice Rooms",
                                 value = metrics.totalVoiceRooms.toString(),
-                                subtitle = "${rooms.size} total rooms",
+                                subtitle = "${metrics.onlineUsers} in rooms • ${rooms.size} total",
                                 icon = Icons.Default.MeetingRoom,
                                 accentColor = ZikuMagenta,
                                 modifier = Modifier.weight(1f)
@@ -190,7 +190,7 @@ fun AdminDashboardContent(
                             AdminStatCard(
                                 title = "Active Rooms",
                                 value = metrics.totalVoiceRooms.toString(),
-                                subtitle = "Moderation enabled",
+                                subtitle = "${metrics.onlineUsers} users in rooms",
                                 icon = Icons.Default.MeetingRoom,
                                 accentColor = ZikuCyan,
                                 modifier = Modifier.weight(1f)
@@ -272,6 +272,30 @@ fun AdminDashboardContent(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                        }
+                    }
+                    if (access.role == AdminRole.SUPER_ADMIN) {
+                        OutlinedButton(
+                            onClick = { onOpenSection(AdminSection.MANAGERS) },
+                            border = BorderStroke(1.dp, ZikuMagenta.copy(alpha = 0.65f)),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("admin_quick_moderate_rooms")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.MeetingRoom,
+                                contentDescription = null,
+                                tint = ZikuMagenta,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Moderate Voice Rooms (${rooms.count { it.active }} Live)",
+                                color = ZikuMagenta,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                     }
                 }

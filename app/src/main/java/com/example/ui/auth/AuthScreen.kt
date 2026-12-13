@@ -322,7 +322,7 @@ fun AuthScreen(
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "9-Seat Live Voice Rooms • Rocket Gifts • VIP & SVIP Crowns • Global Party",
+                text = "12-Seat Live Voice Rooms • Rocket Gifts • VIP & SVIP Crowns • Global Party",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
@@ -336,7 +336,7 @@ fun AuthScreen(
             ) {
                 FeatureBadgeChip(
                     icon = Icons.Default.GraphicEq,
-                    label = "9 Mic Seats",
+                    label = "12 Mic Seats",
                     tint = ZikuCyan,
                     modifier = Modifier.weight(1f)
                 )
